@@ -31,6 +31,12 @@ export interface ProxyConfig {
   latencyMs: number | null;
   lastCheckedAt: string | null;
   checkNote: string;
+  fraudScore?: number | null;
+  fraudLevel?: 'low' | 'medium' | 'high' | null;
+  blacklisted?: boolean;
+  isDatacenterOrHosting?: boolean;
+  fraudSignals?: string[];
+  lastFraudCheckAt?: string | null;
 }
 
 export interface SavedProxy {
@@ -51,6 +57,12 @@ export interface SavedProxy {
   status: ProxyStatus;
   latencyMs: number | null;
   lastCheckedAt: string | null;
+  fraudScore?: number | null;
+  fraudLevel?: 'low' | 'medium' | 'high' | null;
+  blacklisted?: boolean;
+  isDatacenterOrHosting?: boolean;
+  fraudSignals?: string[];
+  lastFraudCheckAt?: string | null;
 }
 
 export interface DeviceFingerprint {
@@ -235,11 +247,49 @@ export interface WebInspectResult {
   error?: string;
 }
 
+export interface IpFraudCheckResult {
+  ip: string;
+  riskScore: number;
+  riskLevel: 'low' | 'medium' | 'high';
+  blacklisted: boolean;
+  dnsblHits: Array<{ provider: string; listed: boolean; detail: string }>;
+  reverseDns: string;
+  isp: string;
+  asn: string;
+  country: string;
+  countryCode: string;
+  city: string;
+  timezone: string;
+  isDatacenterOrHosting: boolean;
+  signals: Array<{ level: 'ok' | 'warn' | 'risk'; label: string; detail: string }>;
+  checkedAt: string;
+}
+
+export interface RiskSignalItem {
+  id: string;
+  category: 'ip' | 'proxy' | 'ua' | 'fingerprint' | 'locale';
+  severity: 'high' | 'medium' | 'ok';
+  title: string;
+  detail: string;
+}
+
+export interface ProfileRiskAudit {
+  riskScore: number;
+  status: 'high' | 'medium' | 'clean';
+  highCount: number;
+  mediumCount: number;
+  items: RiskSignalItem[];
+}
+
 export interface NexaDesktopBridge {
   launchProfile: (
     profileConfig: unknown,
   ) => Promise<{ ok: boolean; partition?: string }>;
   stopProfile: (profileId: string) => Promise<{ ok: boolean }>;
+  wipeProfileSession: (
+    partitionKey: string,
+    profileId: string,
+  ) => Promise<{ ok: boolean }>;
   getActivePartitions: () => Promise<string[]>;
   humanType: (
     profileId: string,

@@ -7,6 +7,7 @@ import dns from 'dns';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import {
@@ -27,6 +28,7 @@ import {
 import type {
   AuthStatus,
   BrowserProfile,
+  IpFraudCheckResult,
   ProxyConfig,
   SavedProxy,
 } from './src/types/profile.ts';
@@ -256,6 +258,9 @@ function isPrivateOrDisallowedIp(ip: string): boolean {
   return true;
 }
 
+const PUBLIC_DNS_CACHE_TTL_MS = 60_000;
+const publicDnsCache = new Map<string, { ip: string; family: 4 | 6; expiresAt: number }>();
+
 async function resolveAndValidatePublicHost(rawHost: string): Promise<{ ip: string; family: 4 | 6 }> {
   const host = rawHost.trim().replace(/^\[|\]$/g, '');
   if (!host || host.length > 253) throw new Error('Invalid hostname or IP address.');
@@ -269,6 +274,10 @@ async function resolveAndValidatePublicHost(rawHost: string): Promise<{ ip: stri
     }
     return { ip: host, family: net.isIPv6(host) ? 6 : 4 };
   }
+  const cached = publicDnsCache.get(lower);
+  if (cached && Date.now() < cached.expiresAt && !isPrivateOrDisallowedIp(cached.ip)) {
+    return { ip: cached.ip, family: cached.family };
+  }
   const records = await dns.promises.lookup(host, { all: true });
   if (!records || records.length === 0) throw new Error('Could not resolve hostname.');
   for (const rec of records) {
@@ -277,7 +286,30 @@ async function resolveAndValidatePublicHost(rawHost: string): Promise<{ ip: stri
     }
   }
   const ipv4 = records.find((r) => r.family === 4) || records[0];
-  return { ip: ipv4.address, family: ipv4.family === 6 ? 6 : 4 };
+  const resolved = { ip: ipv4.address, family: (ipv4.family === 6 ? 6 : 4) as 4 | 6 };
+  if (publicDnsCache.size >= 500) {
+    publicDnsCache.clear();
+  }
+  publicDnsCache.set(lower, { ...resolved, expiresAt: Date.now() + PUBLIC_DNS_CACHE_TTL_MS });
+  return resolved;
+}
+
+function prewarmProfileHosts(profile: BrowserProfile): void {
+  if (profile.proxy?.host && profile.proxy.mode !== 'direct') {
+    void resolveAndValidatePublicHost(profile.proxy.host).catch(() => {});
+  }
+  const bookmarks = Array.isArray(profile.bookmarks) ? profile.bookmarks.slice(0, 3) : [];
+  for (const bm of bookmarks) {
+    if (!bm?.url) continue;
+    try {
+      const parsed = new URL(bm.url);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        void resolveAndValidatePublicHost(parsed.hostname).catch(() => {});
+      }
+    } catch {
+      // Ignore invalid bookmark URLs
+    }
+  }
 }
 
 function testTcpConnect(
@@ -401,6 +433,171 @@ async function lookupGeoIp(ip: string): Promise<GeoLookupData> {
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(fallback);
+      });
+  });
+}
+
+const DNSBL_ZONES: Array<{ provider: string; zone: string }> = [
+  { provider: 'Spamhaus ZEN', zone: 'zen.spamhaus.org' },
+  { provider: 'Barracuda BRBL', zone: 'b.barracudacentral.org' },
+  { provider: 'SORBS DNSBL', zone: 'dnsbl.sorbs.net' },
+  { provider: 'SpamCop BL', zone: 'bl.spamcop.net' },
+];
+
+const HOSTING_ISP_REGEX =
+  /\b(hetzner|ovh|digitalocean|amazon|aws|ec2|google\s*cloud|microsoft\s*azure|azure|linode|akamai\s*connected|vultr|choopa|contabo|oracle\s*cloud|m247|datacamp|leaseweb|cloudflare|fastly|scaleway|quadranet|psychz|tzulo|hosting|datacenter|data\s*center|colocation|server|vps|virtual\s*private|cloud|vpn|proxy|tor\s*exit)\b/i;
+
+const HOSTING_PTR_REGEX =
+  /\b(vps|ec2|compute|cloud|static\.clients|your-server|hetzner|ovh|linode|vultr|digitalocean|amazonaws|googleusercontent|azure|hosting|colocation|server)\b/i;
+
+async function checkIpFraudAndBlacklist(
+  ip: string,
+  geo: GeoLookupData,
+): Promise<IpFraudCheckResult> {
+  const isV4 = net.isIPv4(ip);
+  const reversedOctets = isV4 ? ip.split('.').reverse().join('.') : '';
+
+  const [dnsblHits, reversePtrs] = await Promise.all([
+    isV4
+      ? Promise.all(
+          DNSBL_ZONES.map(async ({ provider, zone }) => {
+            try {
+              const query = `${reversedOctets}.${zone}`;
+              const addrs = await withTimeout<string[] | null>(dns.promises.resolve4(query), 2200, null);
+              if (!addrs || addrs.length === 0) {
+                return { provider, listed: false, detail: 'Clean (not listed)' };
+              }
+              // 127.255.255.x codes from public resolvers indicate query limit/policy rather than IP listing
+              const realListings = addrs.filter(
+                (a) => /^127\.0\.0\.\d+$/.test(a) && !a.startsWith('127.255.'),
+              );
+              if (realListings.length > 0) {
+                return {
+                  provider,
+                  listed: true,
+                  detail: `Listed (${realListings.join(', ')})`,
+                };
+              }
+              return {
+                provider,
+                listed: false,
+                detail: 'Resolver policy code ignored (not listed)',
+              };
+            } catch {
+              return { provider, listed: false, detail: 'Clean (not listed)' };
+            }
+          }),
+        )
+      : Promise.resolve(
+          DNSBL_ZONES.map(({ provider }) => ({
+            provider,
+            listed: false,
+            detail: 'IPv4 DNSBL skipped for IPv6',
+          })),
+        ),
+    withTimeout<string[]>(dns.promises.reverse(ip), 2000, []),
+  ]);
+
+  const reverseDns = reversePtrs[0] || '';
+  const hitCount = dnsblHits.filter((h) => h.listed).length;
+  const blacklisted = hitCount > 0;
+  const isDatacenterOrHosting =
+    HOSTING_ISP_REGEX.test(`${geo.isp} ${geo.asn}`) || HOSTING_PTR_REGEX.test(reverseDns);
+
+  let riskScore = 0;
+  const signals: IpFraudCheckResult['signals'] = [];
+
+  if (blacklisted) {
+    riskScore += Math.min(70, hitCount * 38);
+    signals.push({
+      level: 'risk',
+      label: `Listed on ${hitCount} Blacklist${hitCount > 1 ? 's' : ''}`,
+      detail: dnsblHits
+        .filter((h) => h.listed)
+        .map((h) => `${h.provider}: ${h.detail}`)
+        .join(' · '),
+    });
+  } else {
+    signals.push({
+      level: 'ok',
+      label: 'DNSBL Blacklists Clean',
+      detail: `Checked ${DNSBL_ZONES.length} blocklists with 0 confirmed hits.`,
+    });
+  }
+
+  if (isDatacenterOrHosting) {
+    riskScore += 28;
+    signals.push({
+      level: 'warn',
+      label: 'Datacenter / Hosting ASN Detected',
+      detail: `${geo.isp || geo.asn || reverseDns} matches cloud/server infrastructure.`,
+    });
+  } else if (geo.isp) {
+    signals.push({
+      level: 'ok',
+      label: 'ISP / ASN Verified',
+      detail: `${geo.isp}${geo.asn ? ` (${geo.asn})` : ''}`,
+    });
+  }
+
+  if (!reverseDns) {
+    riskScore += 10;
+    signals.push({
+      level: 'warn',
+      label: 'No Reverse DNS (PTR)',
+      detail: 'IP does not advertise a PTR hostname.',
+    });
+  } else {
+    signals.push({
+      level: 'ok',
+      label: 'Reverse DNS Present',
+      detail: reverseDns,
+    });
+  }
+
+  if (geo.country === 'Unknown') {
+    riskScore += 12;
+    signals.push({
+      level: 'warn',
+      label: 'GeoIP Reputation Incomplete',
+      detail: 'External GeoIP database did not return ASN/ISP metadata.',
+    });
+  }
+
+  const finalScore = Math.min(100, riskScore);
+  const riskLevel: IpFraudCheckResult['riskLevel'] =
+    blacklisted || finalScore >= 55 ? 'high' : finalScore >= 25 ? 'medium' : 'low';
+
+  return {
+    ip,
+    riskScore: finalScore,
+    riskLevel,
+    blacklisted,
+    dnsblHits,
+    reverseDns,
+    isp: geo.isp,
+    asn: geo.asn,
+    country: geo.country,
+    countryCode: geo.countryCode,
+    city: geo.city,
+    timezone: geo.timezone,
+    isDatacenterOrHosting,
+    signals,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 function stripHtmlSummary(html: string) {
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
   const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim() : '';
@@ -432,13 +629,14 @@ async function openHttpProxyTunnel(
   password: string,
   targetHost: string,
   targetPort: number,
-  timeoutMs = 7000,
+  timeoutMs = 5500,
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const socket =
       proxyMode === 'https'
         ? tls.connect({ host: proxyIp, port: proxyPort, timeout: timeoutMs })
         : net.connect({ host: proxyIp, port: proxyPort });
+    socket.setNoDelay(true);
     let settled = false;
     const fail = (msg: string) => {
       if (settled) return;
@@ -488,10 +686,11 @@ async function openSocks5Tunnel(
   password: string,
   targetHost: string,
   targetPort: number,
-  timeoutMs = 7000,
+  timeoutMs = 5500,
 ): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host: proxyIp, port: proxyPort });
+    socket.setNoDelay(true);
     let settled = false;
     const fail = (msg: string) => {
       if (settled) return;
@@ -552,6 +751,14 @@ async function openSocks5Tunnel(
   });
 }
 
+const sharedHttpKeepAliveAgent = new http.Agent({
+  keepAlive: true,
+  maxSockets: 24,
+  keepAliveMsecs: 15_000,
+});
+
+const MAX_INSPECT_BODY_BYTES = 120_000;
+
 async function requestOverSocket(
   targetUrl: URL,
   tunnelSocket: net.Socket | null,
@@ -561,28 +768,61 @@ async function requestOverSocket(
   return new Promise((resolve, reject) => {
     const isHttps = targetUrl.protocol === 'https:';
     const targetPort = targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80;
-    const reqHeaders: Record<string, string> = { ...headers, Host: targetUrl.host };
+    const reqHeaders: Record<string, string> = {
+      'Accept-Encoding': 'gzip, deflate, br',
+      ...headers,
+      Host: targetUrl.host,
+    };
+    let reqRef: http.ClientRequest | null = null;
+    let settled = false;
+
     const handleRes = (resMsg: http.IncomingMessage) => {
+      const responseHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(resMsg.headers)) {
+        if (typeof v === 'string') responseHeaders[k] = v;
+        else if (Array.isArray(v)) responseHeaders[k] = v.join(', ');
+      }
+
+      const encoding = (responseHeaders['content-encoding'] || '').toLowerCase().trim();
+      let decodedStream: NodeJS.ReadableStream = resMsg;
+      if (encoding === 'gzip') {
+        decodedStream = resMsg.pipe(zlib.createGunzip());
+      } else if (encoding === 'deflate') {
+        decodedStream = resMsg.pipe(zlib.createInflate());
+      } else if (encoding === 'br') {
+        decodedStream = resMsg.pipe(zlib.createBrotliDecompress());
+      }
+
       const chunks: Buffer[] = [];
       let total = 0;
-      resMsg.on('data', (c: Buffer) => {
-        if (total < 180000) {
-          chunks.push(c);
-          total += c.length;
-        }
-      });
-      resMsg.on('end', () => {
-        const responseHeaders: Record<string, string> = {};
-        for (const [k, v] of Object.entries(resMsg.headers)) {
-          if (typeof v === 'string') responseHeaders[k] = v;
-          else if (Array.isArray(v)) responseHeaders[k] = v.join(', ');
-        }
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
         resolve({
           statusCode: resMsg.statusCode || 0,
           statusText: resMsg.statusMessage || '',
           responseHeaders,
-          body: Buffer.concat(chunks).toString('utf8').slice(0, 180000),
+          body: Buffer.concat(chunks).toString('utf8').slice(0, MAX_INSPECT_BODY_BYTES),
         });
+      };
+
+      decodedStream.on('data', (c: Buffer) => {
+        chunks.push(c);
+        total += c.length;
+        if (total >= MAX_INSPECT_BODY_BYTES) {
+          resMsg.destroy();
+          reqRef?.destroy();
+          finish();
+        }
+      });
+      decodedStream.on('end', finish);
+      decodedStream.on('error', () => {
+        if (chunks.length > 0) finish();
+        else if (!settled) {
+          settled = true;
+          reject(new Error('Failed to decode upstream response stream.'));
+        }
       });
     };
 
@@ -598,14 +838,18 @@ async function requestOverSocket(
           method: 'GET',
           path: targetUrl.toString(),
           headers: reqHeaders,
-          timeout: 7000,
+          agent: sharedHttpKeepAliveAgent,
+          timeout: 5500,
         },
         handleRes,
       );
-      req.on('error', reject);
+      reqRef = req;
+      req.on('error', (err) => {
+        if (!settled) reject(err);
+      });
       req.on('timeout', () => {
         req.destroy();
-        reject(new Error('HTTP proxy request timed out.'));
+        if (!settled) reject(new Error('HTTP proxy request timed out.'));
       });
       req.end();
       return;
@@ -615,8 +859,10 @@ async function requestOverSocket(
       reject(new Error('Missing proxy tunnel socket.'));
       return;
     }
+    tunnelSocket.setNoDelay(true);
     if (isHttps) {
       const tlsSock = tls.connect({ socket: tunnelSocket, servername: targetUrl.hostname });
+      tlsSock.setNoDelay(true);
       const req = https.request(
         {
           host: targetUrl.hostname,
@@ -626,10 +872,18 @@ async function requestOverSocket(
           headers: reqHeaders,
           createConnection: () => tlsSock,
           agent: false,
+          timeout: 5500,
         },
         handleRes,
       );
-      req.on('error', reject);
+      reqRef = req;
+      req.on('error', (err) => {
+        if (!settled) reject(err);
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        if (!settled) reject(new Error('HTTPS tunnel request timed out.'));
+      });
       req.end();
     } else {
       const req = http.request(
@@ -641,10 +895,18 @@ async function requestOverSocket(
           headers: reqHeaders,
           createConnection: () => tunnelSocket,
           agent: false,
+          timeout: 5500,
         },
         handleRes,
       );
-      req.on('error', reject);
+      reqRef = req;
+      req.on('error', (err) => {
+        if (!settled) reject(err);
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        if (!settled) reject(new Error('HTTP tunnel request timed out.'));
+      });
       req.end();
     }
   });
@@ -939,6 +1201,9 @@ async function startServer() {
 
     recordActivity('PROFILE_CREATED', id, body.name.trim(), `Created profile (${cleanProxy.mode.toUpperCase()} ${cleanProxy.host || 'Direct'}).`);
     const created = getProfileByIdWithSecret(id);
+    if (created?.profile) {
+      prewarmProfileHosts(created.profile);
+    }
     res.status(201).json(created?.profile);
   });
 
@@ -1001,7 +1266,11 @@ async function startServer() {
       existing.profile.id,
     );
     recordActivity('PROFILE_STARTED', existing.profile.id, existing.profile.name, `Started isolated session (${existing.profile.cookieStorage.partitionKey}).`);
-    res.json(getProfileByIdWithSecret(existing.profile.id)?.profile);
+    const opened = getProfileByIdWithSecret(existing.profile.id)?.profile;
+    if (opened) {
+      prewarmProfileHosts(opened);
+    }
+    res.json(opened);
   });
 
   app.post('/api/profiles/:id/close', requireAuth, (req, res) => {
@@ -1021,17 +1290,26 @@ async function startServer() {
       res.status(404).json({ error: 'Profile not found.' });
       return;
     }
-    const permanent = req.query.permanent === 'true' || existing.profile.trashed;
+    const wipe = req.query.wipe === 'true';
+    const permanent = wipe || req.query.permanent === 'true' || existing.profile.trashed;
+    const partitionKey = existing.profile.cookieStorage.partitionKey;
+
     if (permanent) {
       db.prepare('DELETE FROM profiles WHERE id = ?').run(existing.profile.id);
-      recordActivity('PROFILE_DELETED', existing.profile.id, existing.profile.name, 'Permanently deleted profile.');
+      db.prepare('DELETE FROM activity_logs WHERE target_id = ?').run(existing.profile.id);
+      recordActivity(
+        'PROFILE_WIPED',
+        '',
+        'Profile Wiped',
+        'Permanently wiped profile, credentials, and isolated session storage.',
+      );
     } else {
       db.prepare("UPDATE profiles SET status = 'inactive', trashed = 1 WHERE id = ?").run(
         existing.profile.id,
       );
       recordActivity('PROFILE_TRASHED', existing.profile.id, existing.profile.name, 'Moved profile to trash.');
     }
-    res.json({ ok: true });
+    res.json({ ok: true, permanent, wipedPartitionKey: permanent ? partitionKey : null });
   });
 
   app.post('/api/profiles/:id/restore', requireAuth, (req, res) => {
@@ -1048,7 +1326,7 @@ async function startServer() {
   app.post('/api/profiles/bulk', requireAuth, (req, res) => {
     const { ids, action, groupId } = req.body as {
       ids?: string[];
-      action?: 'open' | 'close' | 'trash' | 'restore' | 'moveGroup';
+      action?: 'open' | 'close' | 'trash' | 'restore' | 'moveGroup' | 'permanentDelete';
       groupId?: string;
     };
     if (!Array.isArray(ids) || ids.length === 0 || !action) {
@@ -1056,6 +1334,8 @@ async function startServer() {
       return;
     }
     const now = new Date().toISOString();
+    const wipedPartitions: string[] = [];
+
     for (const id of ids) {
       if (action === 'open') {
         db.prepare("UPDATE profiles SET status = 'active', last_used_at = ? WHERE id = ?").run(now, id);
@@ -1067,10 +1347,27 @@ async function startServer() {
         db.prepare('UPDATE profiles SET trashed = 0 WHERE id = ?').run(id);
       } else if (action === 'moveGroup' && groupId) {
         db.prepare('UPDATE profiles SET group_id = ? WHERE id = ?').run(groupId, id);
+      } else if (action === 'permanentDelete') {
+        const found = getProfileByIdWithSecret(id);
+        if (found) {
+          wipedPartitions.push(found.profile.cookieStorage.partitionKey);
+        }
+        db.prepare('DELETE FROM profiles WHERE id = ?').run(id);
+        db.prepare('DELETE FROM activity_logs WHERE target_id = ?').run(id);
       }
     }
-    recordActivity('BULK_ACTION', `${ids.length} profiles`, action, `Executed bulk ${action}.`);
-    res.json(getFullState().profiles);
+
+    if (action === 'permanentDelete') {
+      recordActivity(
+        'BULK_WIPE',
+        '',
+        `${ids.length} profiles`,
+        `Permanently wiped ${ids.length} profile(s) and cleared isolated session data.`,
+      );
+    } else {
+      recordActivity('BULK_ACTION', `${ids.length} profiles`, action, `Executed bulk ${action}.`);
+    }
+    res.json({ profiles: getFullState().profiles, wipedPartitions });
   });
 
   // Proxies (passwords encrypted at rest, never returned in responses or logs)
@@ -1094,8 +1391,10 @@ async function startServer() {
     db.prepare(
       `INSERT INTO proxies (
         id, label, mode, host, port, username, password_secret,
-        resolved_ip, country, country_code, city, timezone, isp, status, latency_ms, last_checked_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        resolved_ip, country, country_code, city, timezone, isp, status, latency_ms, last_checked_at,
+        fraud_score, fraud_level, blacklisted, is_datacenter, fraud_signals_json, last_fraud_check_at,
+        created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       (body.label || `${body.host}:${portNum}`).slice(0, 80),
@@ -1113,6 +1412,14 @@ async function startServer() {
       body.status || 'unchecked',
       body.latencyMs ?? null,
       body.lastCheckedAt ?? null,
+      typeof body.fraudScore === 'number' ? body.fraudScore : null,
+      body.fraudLevel === 'low' || body.fraudLevel === 'medium' || body.fraudLevel === 'high'
+        ? body.fraudLevel
+        : null,
+      body.blacklisted ? 1 : 0,
+      body.isDatacenterOrHosting ? 1 : 0,
+      JSON.stringify(Array.isArray(body.fraudSignals) ? body.fraudSignals.map(String) : []),
+      body.lastFraudCheckAt ?? null,
       now,
     );
     recordActivity('PROXY_ADDED', id, `${body.host.trim()}:${portNum}`, 'Added encrypted proxy to pool.');
@@ -1323,9 +1630,119 @@ async function startServer() {
     }
   });
 
-  // Fail-Closed Web Inspector
+  // Real IP Fraud & Blacklist Score Checker (SSRF-hardened DNSBL + PTR + GeoIP ASN analysis)
+  app.post('/api/proxy/fraud-check', requireAuth, async (req, res) => {
+    const { host, profileId, proxyId } = req.body as {
+      host?: string;
+      profileId?: string;
+      proxyId?: string;
+    };
+    if (!host || typeof host !== 'string' || !host.trim()) {
+      res.status(400).json({ error: 'Proxy host or IP address is required for fraud check.' });
+      return;
+    }
+
+    try {
+      const { ip } = await resolveAndValidatePublicHost(host);
+      const geo = await lookupGeoIp(ip);
+      const result = await checkIpFraudAndBlacklist(ip, geo);
+      const signalTexts = result.signals.map((s) => `${s.label}: ${s.detail}`);
+
+      if (profileId) {
+        const found = getProfileByIdWithSecret(profileId);
+        if (found) {
+          const nextProxy: ProxyConfig = {
+            ...found.profile.proxy,
+            password: '',
+            hasPassword: found.profile.proxy.hasPassword,
+            resolvedIp: result.ip,
+            country: result.country !== 'Unknown' ? result.country : found.profile.proxy.country,
+            countryCode:
+              result.country !== 'Unknown'
+                ? result.countryCode
+                : found.profile.proxy.countryCode,
+            city: result.city || found.profile.proxy.city,
+            isp: result.isp || found.profile.proxy.isp,
+            asn: result.asn || found.profile.proxy.asn,
+            timezone:
+              result.timezone !== 'UTC' ? result.timezone : found.profile.proxy.timezone,
+            fraudScore: result.riskScore,
+            fraudLevel: result.riskLevel,
+            blacklisted: result.blacklisted,
+            isDatacenterOrHosting: result.isDatacenterOrHosting,
+            fraudSignals: signalTexts,
+            lastFraudCheckAt: result.checkedAt,
+          };
+          db.prepare('UPDATE profiles SET proxy_json = ? WHERE id = ?').run(
+            JSON.stringify(nextProxy),
+            found.profile.id,
+          );
+          recordActivity(
+            result.blacklisted || result.riskLevel === 'high' ? 'IP_RISK_SIGNAL' : 'IP_FRAUD_CHECK',
+            found.profile.id,
+            found.profile.name,
+            `IP ${result.ip} score ${result.riskScore}/100 (${result.blacklisted ? 'BLACKLISTED' : result.riskLevel.toUpperCase()}).`,
+          );
+        }
+      }
+
+      if (proxyId) {
+        db.prepare(
+          `UPDATE proxies SET
+            resolved_ip = ?, country = CASE WHEN ? != 'Unknown' THEN ? ELSE country END,
+            country_code = CASE WHEN ? != 'Unknown' THEN ? ELSE country_code END,
+            city = CASE WHEN ? != '' THEN ? ELSE city END,
+            timezone = CASE WHEN ? != 'UTC' THEN ? ELSE timezone END,
+            isp = CASE WHEN ? != '' THEN ? ELSE isp END,
+            fraud_score = ?, fraud_level = ?, blacklisted = ?, is_datacenter = ?,
+            fraud_signals_json = ?, last_fraud_check_at = ?
+          WHERE id = ?`,
+        ).run(
+          result.ip,
+          result.country,
+          result.country,
+          result.country,
+          result.countryCode,
+          result.city,
+          result.city,
+          result.timezone,
+          result.timezone,
+          result.isp,
+          result.isp,
+          result.riskScore,
+          result.riskLevel,
+          result.blacklisted ? 1 : 0,
+          result.isDatacenterOrHosting ? 1 : 0,
+          JSON.stringify(signalTexts),
+          result.checkedAt,
+          proxyId,
+        );
+        recordActivity(
+          result.blacklisted || result.riskLevel === 'high' ? 'IP_RISK_SIGNAL' : 'IP_FRAUD_CHECK',
+          proxyId,
+          result.ip,
+          `Proxy IP score ${result.riskScore}/100 (${result.blacklisted ? 'BLACKLISTED' : result.riskLevel.toUpperCase()}).`,
+        );
+      }
+
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to run IP fraud & blacklist check.',
+      });
+    }
+  });
+
+  // Fail-Closed Web Inspector with parallel DNS validation, safe redirects & 15s cache
+  const INSPECT_CACHE_TTL_MS = 15_000;
+  const inspectResponseCache = new Map<string, { payload: Record<string, unknown>; expiresAt: number }>();
+
   app.post('/api/browser/inspect', requireAuth, async (req, res) => {
-    const { profileId, url } = req.body as { profileId?: string; url?: string };
+    const { profileId, url, bypassCache } = req.body as {
+      profileId?: string;
+      url?: string;
+      bypassCache?: boolean;
+    };
     const found = profileId ? getProfileByIdWithSecret(profileId) : null;
     if (!found) {
       res.status(404).json({ error: 'Profile not found.' });
@@ -1345,12 +1762,6 @@ async function startServer() {
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       res.status(400).json({ error: 'Only http:// and https:// URLs are permitted.' });
-      return;
-    }
-    try {
-      await resolveAndValidatePublicHost(parsed.hostname);
-    } catch (err) {
-      res.status(403).json({ error: err instanceof Error ? err.message : 'Blocked host.' });
       return;
     }
 
@@ -1398,91 +1809,153 @@ async function startServer() {
       return;
     }
 
+    let proxyIp = '';
+    try {
+      if (!isDirect && profile.proxy.host) {
+        const [, resolvedProxy] = await Promise.all([
+          resolveAndValidatePublicHost(parsed.hostname),
+          resolveAndValidatePublicHost(profile.proxy.host),
+        ]);
+        proxyIp = resolvedProxy.ip;
+      } else {
+        await resolveAndValidatePublicHost(parsed.hostname);
+      }
+    } catch (err) {
+      res.status(403).json({ error: err instanceof Error ? err.message : 'Blocked host.' });
+      return;
+    }
+
+    const cacheKey = `${profile.id}::${isDirect ? 'direct' : `${profile.proxy.mode}:${profile.proxy.host}:${profile.proxy.port}`}::${parsed.toString()}`;
+    if (!bypassCache) {
+      const hit = inspectResponseCache.get(cacheKey);
+      if (hit && Date.now() < hit.expiresAt) {
+        res.json({ ...hit.payload, elapsedMs: 1 });
+        return;
+      }
+    }
+
     const start = Date.now();
     try {
       let statusCode = 0;
       let statusText = '';
       let responseHeaders: Record<string, string> = {};
       let rawText = '';
+      let currentUrl = parsed;
       let finalUrl = parsed.toString();
-      let usedProxy = false;
-      let proxyHostUsed = '';
+      const usedProxy = !isDirect && Boolean(profile.proxy.host && profile.proxy.port);
+      const proxyHostUsed = usedProxy
+        ? `${profile.proxy.mode.toUpperCase()} ${profile.proxy.host}:${profile.proxy.port}`
+        : '';
 
-      if (!isDirect && profile.proxy.host && profile.proxy.port) {
-        const { ip: proxyIp } = await resolveAndValidatePublicHost(profile.proxy.host);
-        const targetPort = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
-        usedProxy = true;
-        proxyHostUsed = `${profile.proxy.mode.toUpperCase()} ${profile.proxy.host}:${profile.proxy.port}`;
-
-        if (profile.proxy.mode === 'socks5') {
-          const sock = await openSocks5Tunnel(
-            proxyIp,
-            profile.proxy.port,
-            profile.proxy.username,
-            proxyPasswordSecret,
-            parsed.hostname,
-            targetPort,
-          );
-          const proxied = await requestOverSocket(parsed, sock, null, sentHeaders);
-          statusCode = proxied.statusCode;
-          statusText = proxied.statusText;
-          responseHeaders = proxied.responseHeaders;
-          rawText = proxied.body;
-        } else if (parsed.protocol === 'http:') {
-          const proxied = await requestOverSocket(
-            parsed,
-            null,
-            {
-              ip: proxyIp,
-              port: profile.proxy.port,
-              username: profile.proxy.username,
-              password: proxyPasswordSecret,
-            },
-            sentHeaders,
-          );
-          statusCode = proxied.statusCode;
-          statusText = proxied.statusText;
-          responseHeaders = proxied.responseHeaders;
-          rawText = proxied.body;
-        } else {
-          const sock = await openHttpProxyTunnel(
-            profile.proxy.mode,
-            proxyIp,
-            profile.proxy.port,
-            profile.proxy.username,
-            proxyPasswordSecret,
-            parsed.hostname,
-            targetPort,
-          );
-          const proxied = await requestOverSocket(parsed, sock, null, sentHeaders);
-          statusCode = proxied.statusCode;
-          statusText = proxied.statusText;
-          responseHeaders = proxied.responseHeaders;
-          rawText = proxied.body;
+      const MAX_REDIRECTS = 3;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        if (hop > 0) {
+          await resolveAndValidatePublicHost(currentUrl.hostname);
         }
-      } else {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 7000);
-        const upstream = await fetch(parsed.toString(), {
-          method: 'GET',
-          headers: sentHeaders,
-          redirect: 'manual',
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        statusCode = upstream.status;
-        statusText = upstream.statusText;
-        finalUrl = upstream.url || parsed.toString();
-        upstream.headers.forEach((value, key) => {
-          responseHeaders[key] = value;
-        });
-        rawText = (await upstream.text()).slice(0, 180000);
+
+        if (usedProxy && profile.proxy.port) {
+          const targetPort = currentUrl.port
+            ? Number(currentUrl.port)
+            : currentUrl.protocol === 'https:'
+              ? 443
+              : 80;
+
+          if (profile.proxy.mode === 'socks5') {
+            const sock = await openSocks5Tunnel(
+              proxyIp,
+              profile.proxy.port,
+              profile.proxy.username,
+              proxyPasswordSecret,
+              currentUrl.hostname,
+              targetPort,
+              4500,
+            );
+            const proxied = await requestOverSocket(currentUrl, sock, null, sentHeaders);
+            statusCode = proxied.statusCode;
+            statusText = proxied.statusText;
+            responseHeaders = proxied.responseHeaders;
+            rawText = proxied.body;
+          } else if (currentUrl.protocol === 'http:') {
+            const proxied = await requestOverSocket(
+              currentUrl,
+              null,
+              {
+                ip: proxyIp,
+                port: profile.proxy.port,
+                username: profile.proxy.username,
+                password: proxyPasswordSecret,
+              },
+              sentHeaders,
+            );
+            statusCode = proxied.statusCode;
+            statusText = proxied.statusText;
+            responseHeaders = proxied.responseHeaders;
+            rawText = proxied.body;
+          } else {
+            const sock = await openHttpProxyTunnel(
+              profile.proxy.mode,
+              proxyIp,
+              profile.proxy.port,
+              profile.proxy.username,
+              proxyPasswordSecret,
+              currentUrl.hostname,
+              targetPort,
+              4500,
+            );
+            const proxied = await requestOverSocket(currentUrl, sock, null, sentHeaders);
+            statusCode = proxied.statusCode;
+            statusText = proxied.statusText;
+            responseHeaders = proxied.responseHeaders;
+            rawText = proxied.body;
+          }
+        } else {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 5000);
+          const upstream = await fetch(currentUrl.toString(), {
+            method: 'GET',
+            headers: {
+              ...sentHeaders,
+              'Accept-Encoding': 'gzip, deflate, br',
+            },
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          statusCode = upstream.status;
+          statusText = upstream.statusText;
+          responseHeaders = {};
+          upstream.headers.forEach((value, key) => {
+            responseHeaders[key] = value;
+          });
+          rawText = (await upstream.text()).slice(0, MAX_INSPECT_BODY_BYTES);
+        }
+
+        finalUrl = currentUrl.toString();
+        const loc = responseHeaders['location'];
+        if (
+          hop < MAX_REDIRECTS &&
+          loc &&
+          [301, 302, 303, 307, 308].includes(statusCode)
+        ) {
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(loc, currentUrl);
+          } catch {
+            break;
+          }
+          if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+            break;
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
       }
 
       const elapsedMs = Date.now() - start;
       const contentType = responseHeaders['content-type'] || '';
       let jsonPayload: unknown | null = null;
-      let pageTitle = parsed.hostname;
+      let pageTitle = currentUrl.hostname;
       let metaDescription = '';
       let detectedLang = '';
       let textPreview = '';
@@ -1496,13 +1969,13 @@ async function startServer() {
         }
       } else {
         const summary = stripHtmlSummary(rawText);
-        pageTitle = summary.title || parsed.hostname;
+        pageTitle = summary.title || currentUrl.hostname;
         metaDescription = summary.description;
         detectedLang = summary.lang;
         textPreview = summary.textPreview;
       }
 
-      res.json({
+      const payload = {
         ok: statusCode >= 200 && statusCode < 400,
         url: parsed.toString(),
         finalUrl,
@@ -1518,7 +1991,17 @@ async function startServer() {
         detectedLang,
         textPreview,
         jsonPayload,
-      });
+      };
+      if (payload.ok) {
+        if (inspectResponseCache.size >= 60) {
+          inspectResponseCache.clear();
+        }
+        inspectResponseCache.set(cacheKey, {
+          payload,
+          expiresAt: Date.now() + INSPECT_CACHE_TTL_MS,
+        });
+      }
+      res.json(payload);
     } catch (err) {
       res.status(502).json({
         ok: false,
@@ -1554,6 +2037,7 @@ async function startServer() {
       path.resolve(__dirname, '..', 'dist'),
     ].filter(Boolean);
     const distDir = distCandidates.find((d) => fs.existsSync(d)) || distCandidates[0];
+    app.use('/assets', express.static(path.resolve(distDir, 'assets'), { maxAge: '7d', immutable: true }));
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));

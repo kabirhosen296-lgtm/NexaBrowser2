@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   ChevronDown,
@@ -34,24 +34,30 @@ import type {
 import {
   UA_PRESETS,
   buildElectronLaunchConfig,
-  calculateLeakScore,
   derivePlatformTagFromUserAgent,
+  evaluateProfileRisk,
   hardenProfileAntiLeak,
   resolveLocaleFromGeo,
   synthesizeDeviceFromUserAgent,
 } from './lib/fingerprint';
 import AuthGate from './components/AuthGate';
 import LiveSignalIndicator from './components/LiveSignalIndicator';
-import DashboardView from './components/DashboardView';
 import ProfilesTableView from './components/ProfilesTableView';
-import ProfileEditorModal from './components/ProfileEditorModal';
-import ProfileBrowserWorkspace from './components/ProfileBrowserWorkspace';
-import ProxiesView from './components/ProxiesView';
-import FingerprintLabView from './components/FingerprintLabView';
-import { ExtensionsView, GroupsView } from './components/GroupsAndExtensionsView';
-import SettingsView from './components/SettingsView';
-import HumanTypingView from './components/HumanTypingView';
-import SynchronizerView from './components/SynchronizerView';
+
+const DashboardView = lazy(() => import('./components/DashboardView'));
+const ProfileEditorModal = lazy(() => import('./components/ProfileEditorModal'));
+const ProfileBrowserWorkspace = lazy(() => import('./components/ProfileBrowserWorkspace'));
+const ProxiesView = lazy(() => import('./components/ProxiesView'));
+const FingerprintLabView = lazy(() => import('./components/FingerprintLabView'));
+const GroupsView = lazy(() =>
+  import('./components/GroupsAndExtensionsView').then((m) => ({ default: m.GroupsView })),
+);
+const ExtensionsView = lazy(() =>
+  import('./components/GroupsAndExtensionsView').then((m) => ({ default: m.ExtensionsView })),
+);
+const SettingsView = lazy(() => import('./components/SettingsView'));
+const HumanTypingView = lazy(() => import('./components/HumanTypingView'));
+const SynchronizerView = lazy(() => import('./components/SynchronizerView'));
 
 type NavSection =
   | 'dashboard'
@@ -373,8 +379,7 @@ export default function App() {
   );
   const riskProfileCount = useMemo(
     () =>
-      state.profiles.filter((p) => !p.trashed && calculateLeakScore(p).status !== 'protected')
-        .length,
+      state.profiles.filter((p) => !p.trashed && evaluateProfileRisk(p).status !== 'clean').length,
     [state.profiles],
   );
 
@@ -404,7 +409,7 @@ export default function App() {
       BrowserProfile,
       'id' | 'serialNumber' | 'createdAt' | 'lastOpenedAt' | 'status' | 'trashed'
     > & { id?: string },
-  ) => {
+  ): Promise<BrowserProfile> => {
     if (payload.id) {
       const res = await authFetch(`/api/profiles/${payload.id}`, {
         method: 'PUT',
@@ -415,7 +420,13 @@ export default function App() {
         const err = await res.json();
         throw new Error(err.error || 'Failed to update profile');
       }
-      await loadState();
+      const updated = (await res.json()) as BrowserProfile;
+      setState((prev) => ({
+        ...prev,
+        profiles: prev.profiles.map((p) => (p.id === updated.id ? updated : p)),
+      }));
+      void loadState();
+      return updated;
     } else {
       const res = await authFetch('/api/profiles', {
         method: 'POST',
@@ -426,7 +437,13 @@ export default function App() {
         const err = await res.json();
         throw new Error(err.error || 'Failed to create profile');
       }
-      await loadState();
+      const created = (await res.json()) as BrowserProfile;
+      setState((prev) => ({
+        ...prev,
+        profiles: [created, ...prev.profiles],
+      }));
+      void loadState();
+      return created;
     }
   };
 
@@ -438,16 +455,16 @@ export default function App() {
         ...prev,
         profiles: prev.profiles.map((p) => (p.id === updated.id ? updated : p)),
       }));
+      setActiveWorkspaceProfileId(updated.id);
+      setWorkspaceVisible(true);
       if (window.nexaDesktop) {
         try {
           const config = JSON.parse(buildElectronLaunchConfig(updated));
-          await window.nexaDesktop.launchProfile(config);
+          void window.nexaDesktop.launchProfile(config).catch(() => {});
         } catch {
           // Fall back to workspace drawer if native launch throws
         }
       }
-      setActiveWorkspaceProfileId(updated.id);
-      setWorkspaceVisible(true);
       void loadState();
     }
   };
@@ -505,11 +522,39 @@ export default function App() {
     });
   };
 
-  const handleTrashProfile = async (id: string, permanent = false) => {
-    const res = await authFetch(`/api/profiles/${id}${permanent ? '?permanent=true' : ''}`, {
+  const handleTrashProfile = async (id: string, permanent = false, wipe = false) => {
+    const targetProfile = state.profiles.find((p) => p.id === id);
+    const shouldWipe = permanent || wipe || Boolean(targetProfile?.trashed);
+
+    if (shouldWipe && window.nexaDesktop) {
+      try {
+        await window.nexaDesktop.stopProfile(id);
+      } catch {
+        // Ignore stop errors
+      }
+    }
+
+    const query = wipe ? '?permanent=true&wipe=true' : permanent ? '?permanent=true' : '';
+    const res = await authFetch(`/api/profiles/${id}${query}`, {
       method: 'DELETE',
     });
+
     if (res.ok) {
+      const data = (await res.json()) as { wipedPartitionKey?: string | null };
+      if (shouldWipe && window.nexaDesktop) {
+        try {
+          await window.nexaDesktop.wipeProfileSession(
+            data.wipedPartitionKey || targetProfile?.cookieStorage.partitionKey || '',
+            id,
+          );
+        } catch {
+          // Ignore disk wipe errors on web preview
+        }
+      }
+      if (activeWorkspaceProfileId === id) {
+        setActiveWorkspaceProfileId(null);
+        setWorkspaceVisible(false);
+      }
       await loadState();
     }
   };
@@ -521,17 +566,64 @@ export default function App() {
     }
   };
 
+  const handleFraudScanProfile = async (profile: BrowserProfile) => {
+    const host = (profile.proxy.host || profile.proxy.resolvedIp || '').trim();
+    if (!host) return;
+    const res = await authFetch('/api/proxy/fraud-check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host,
+        port: profile.proxy.port,
+        profileId: profile.id,
+      }),
+    });
+    if (res.ok) {
+      await loadState();
+    }
+  };
+
   const handleBulkAction = async (
     ids: string[],
-    action: 'open' | 'close' | 'trash' | 'restore' | 'moveGroup',
+    action: 'open' | 'close' | 'trash' | 'restore' | 'moveGroup' | 'permanentDelete',
     groupId?: string,
   ) => {
+    const targetPartitions = ids
+      .map((id) => ({
+        id,
+        partitionKey:
+          state.profiles.find((p) => p.id === id)?.cookieStorage.partitionKey || '',
+      }));
+
+    if (action === 'permanentDelete' && window.nexaDesktop) {
+      await Promise.allSettled(ids.map((id) => window.nexaDesktop!.stopProfile(id)));
+    }
+
     const res = await authFetch('/api/profiles/bulk', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids, action, groupId }),
     });
     if (res.ok) {
+      const data = (await res.json()) as { wipedPartitions?: string[] };
+      if (action === 'permanentDelete' && window.nexaDesktop) {
+        await Promise.allSettled(
+          targetPartitions.map((item, idx) =>
+            window.nexaDesktop!.wipeProfileSession(
+              data.wipedPartitions?.[idx] || item.partitionKey,
+              item.id,
+            ),
+          ),
+        );
+      }
+      if (
+        (action === 'permanentDelete' || action === 'trash' || action === 'close') &&
+        activeWorkspaceProfileId &&
+        ids.includes(activeWorkspaceProfileId)
+      ) {
+        setActiveWorkspaceProfileId(null);
+        setWorkspaceVisible(false);
+      }
       await loadState();
       if (action === 'open' && ids.length > 0) {
         setActiveWorkspaceProfileId(ids[0]);
@@ -596,6 +688,12 @@ export default function App() {
         latencyMs: prx.latencyMs,
         lastCheckedAt: prx.lastCheckedAt,
         checkNote: `Loaded from saved proxy (${prx.label})`,
+        fraudScore: prx.fraudScore ?? null,
+        fraudLevel: prx.fraudLevel ?? null,
+        blacklisted: prx.blacklisted ?? false,
+        isDatacenterOrHosting: prx.isDatacenterOrHosting ?? false,
+        fraudSignals: prx.fraudSignals ?? [],
+        lastFraudCheckAt: prx.lastFraudCheckAt ?? null,
       },
       fingerprint: fp,
       locale: {
@@ -617,7 +715,10 @@ export default function App() {
         cacheSizeMb: 0,
       },
       extensions: ['ext-cookie-editor'],
-      bookmarks: [{ title: 'HTTPBin Inspector', url: 'https://httpbin.org/anything' }],
+      bookmarks: [
+        { title: 'Example.com', url: 'https://example.com' },
+        { title: 'Cloudflare Trace', url: 'https://1.1.1.1/cdn-cgi/trace' },
+      ],
       status: 'inactive',
       trashed: false,
       createdAt: '',
@@ -691,7 +792,10 @@ export default function App() {
         cacheSizeMb: 0,
       },
       extensions: ['ext-cookie-editor'],
-      bookmarks: [{ title: 'HTTPBin Inspector', url: 'https://httpbin.org/anything' }],
+      bookmarks: [
+        { title: 'Example.com', url: 'https://example.com' },
+        { title: 'Cloudflare Trace', url: 'https://1.1.1.1/cdn-cgi/trace' },
+      ],
       status: 'inactive',
       trashed: false,
       createdAt: '',
@@ -1123,160 +1227,177 @@ export default function App() {
             </div>
           )}
 
-          {editorOpen ? (
-            <ProfileEditorModal
-              isOpen={editorOpen}
-              embedded
-              initialProfile={editingProfile}
-              groups={state.groups}
-              extensions={state.extensions}
-              defaultStrictLeakGuard={state.settings.strictLeakGuardDefault}
-              authFetch={authFetch}
-              onClose={() => {
-                setEditorOpen(false);
-                setEditingProfile(null);
-              }}
-              onSave={handleSaveProfile}
-            />
-          ) : (
-            <motion.div
-              key={activeNav}
-              initial={{ opacity: 0, y: 8, rotateX: 1.5 }}
-              animate={{ opacity: 1, y: 0, rotateX: 0 }}
-              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
-            >
-              {activeNav === 'dashboard' && (
-                <DashboardView
-                  profiles={state.profiles}
-                  proxies={state.proxies}
-                  groups={state.groups}
-                  activityLogs={state.activityLogs}
-                  darkMode={activeTheme === 'dark'}
-                  onNavigateProfiles={() => setActiveNav('profiles')}
-                  onCreateNewProfile={() => {
-                    setEditingProfile(null);
-                    setEditorOpen(true);
-                  }}
-                  onOpenProfile={handleOpenProfile}
-                  onHardenRiskyProfiles={handleHardenRiskyProfiles}
-                />
-              )}
+          <Suspense
+            fallback={
+              <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500 dark:border-[#1E2433] dark:bg-[#10141F] dark:text-slate-400">
+                Loading view...
+              </div>
+            }
+          >
+            {editorOpen ? (
+              <ProfileEditorModal
+                isOpen={editorOpen}
+                embedded
+                initialProfile={editingProfile}
+                groups={state.groups}
+                extensions={state.extensions}
+                defaultStrictLeakGuard={state.settings.strictLeakGuardDefault}
+                authFetch={authFetch}
+                onClose={() => {
+                  setEditorOpen(false);
+                  setEditingProfile(null);
+                }}
+                onSave={handleSaveProfile}
+                onSaveAndOpen={async (payload) => {
+                  const saved = await handleSaveProfile(payload);
+                  await handleOpenProfile(saved.id);
+                }}
+              />
+            ) : (
+              <motion.div
+                key={activeNav}
+                initial={{ opacity: 0, y: 8, rotateX: 1.5 }}
+                animate={{ opacity: 1, y: 0, rotateX: 0 }}
+                transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+              >
+                {activeNav === 'dashboard' && (
+                  <DashboardView
+                    profiles={state.profiles}
+                    proxies={state.proxies}
+                    groups={state.groups}
+                    activityLogs={state.activityLogs}
+                    darkMode={activeTheme === 'dark'}
+                    onNavigateProfiles={() => setActiveNav('profiles')}
+                    onCreateNewProfile={() => {
+                      setEditingProfile(null);
+                      setEditorOpen(true);
+                    }}
+                    onOpenProfile={handleOpenProfile}
+                    onHardenRiskyProfiles={handleHardenRiskyProfiles}
+                  />
+                )}
 
-              {activeNav === 'profiles' && (
-                <ProfilesTableView
-                  profiles={state.profiles}
-                  groups={state.groups}
-                  loading={loading}
-                  onCreateNew={() => {
-                    setEditingProfile(null);
-                    setEditorOpen(true);
-                  }}
-                  onEdit={(p) => {
-                    setEditingProfile(p);
-                    setEditorOpen(true);
-                  }}
-                  onDuplicate={handleDuplicateProfile}
-                  onOpenProfile={handleOpenProfile}
-                  onCloseProfile={handleCloseProfile}
-                  onTrashProfile={handleTrashProfile}
-                  onRestoreProfile={handleRestoreProfile}
-                  onBulkAction={handleBulkAction}
-                />
-              )}
+                {activeNav === 'profiles' && (
+                  <ProfilesTableView
+                    profiles={state.profiles}
+                    groups={state.groups}
+                    loading={loading}
+                    onCreateNew={() => {
+                      setEditingProfile(null);
+                      setEditorOpen(true);
+                    }}
+                    onEdit={(p) => {
+                      setEditingProfile(p);
+                      setEditorOpen(true);
+                    }}
+                    onDuplicate={handleDuplicateProfile}
+                    onOpenProfile={handleOpenProfile}
+                    onCloseProfile={handleCloseProfile}
+                    onTrashProfile={handleTrashProfile}
+                    onRestoreProfile={handleRestoreProfile}
+                    onScanIpFraud={handleFraudScanProfile}
+                    onBulkAction={handleBulkAction}
+                  />
+                )}
 
-              {activeNav === 'trash' && (
-                <ProfilesTableView
-                  profiles={state.profiles}
-                  groups={state.groups}
-                  loading={loading}
-                  isTrashView
-                  onCreateNew={() => {}}
-                  onEdit={() => {}}
-                  onDuplicate={() => {}}
-                  onOpenProfile={() => {}}
-                  onCloseProfile={() => {}}
-                  onTrashProfile={handleTrashProfile}
-                  onRestoreProfile={handleRestoreProfile}
-                  onBulkAction={handleBulkAction}
-                />
-              )}
+                {activeNav === 'trash' && (
+                  <ProfilesTableView
+                    profiles={state.profiles}
+                    groups={state.groups}
+                    loading={loading}
+                    isTrashView
+                    onCreateNew={() => {}}
+                    onEdit={() => {}}
+                    onDuplicate={() => {}}
+                    onOpenProfile={() => {}}
+                    onCloseProfile={() => {}}
+                    onTrashProfile={handleTrashProfile}
+                    onRestoreProfile={handleRestoreProfile}
+                    onScanIpFraud={handleFraudScanProfile}
+                    onBulkAction={handleBulkAction}
+                  />
+                )}
 
-              {activeNav === 'proxies' && (
-                <ProxiesView
-                  proxies={state.proxies}
-                  authFetch={authFetch}
-                  onAddProxy={handleAddProxy}
-                  onDeleteProxy={handleDeleteProxy}
-                  onCreateProfileWithProxy={handleCreateProfileWithProxy}
-                />
-              )}
+                {activeNav === 'proxies' && (
+                  <ProxiesView
+                    proxies={state.proxies}
+                    authFetch={authFetch}
+                    onAddProxy={handleAddProxy}
+                    onDeleteProxy={handleDeleteProxy}
+                    onCreateProfileWithProxy={handleCreateProfileWithProxy}
+                    onRefreshState={loadState}
+                  />
+                )}
 
-              {activeNav === 'typing' && <HumanTypingView profiles={state.profiles} />}
+                {activeNav === 'typing' && <HumanTypingView profiles={state.profiles} />}
 
-              {activeNav === 'sync' && (
-                <SynchronizerView
-                  profiles={state.profiles}
-                  groups={state.groups}
-                  onBulkAction={handleBulkAction}
-                />
-              )}
+                {activeNav === 'sync' && (
+                  <SynchronizerView
+                    profiles={state.profiles}
+                    groups={state.groups}
+                    onBulkAction={handleBulkAction}
+                  />
+                )}
 
-              {activeNav === 'lab' && (
-                <FingerprintLabView
-                  authFetch={authFetch}
-                  onCreateProfileFromLab={handleCreateProfileFromLab}
-                />
-              )}
+                {activeNav === 'lab' && (
+                  <FingerprintLabView
+                    authFetch={authFetch}
+                    onCreateProfileFromLab={handleCreateProfileFromLab}
+                  />
+                )}
 
-              {activeNav === 'groups' && (
-                <GroupsView
-                  groups={state.groups}
-                  profiles={state.profiles}
-                  onCreateGroup={handleCreateGroup}
-                  onDeleteGroup={handleDeleteGroup}
-                />
-              )}
+                {activeNav === 'groups' && (
+                  <GroupsView
+                    groups={state.groups}
+                    profiles={state.profiles}
+                    onCreateGroup={handleCreateGroup}
+                    onDeleteGroup={handleDeleteGroup}
+                  />
+                )}
 
-              {activeNav === 'extensions' && (
-                <ExtensionsView extensions={state.extensions} profiles={state.profiles} />
-              )}
+                {activeNav === 'extensions' && (
+                  <ExtensionsView extensions={state.extensions} profiles={state.profiles} />
+                )}
 
-              {activeNav === 'settings' && (
-                <SettingsView
-                  settings={state.settings}
-                  envPasscodeActive={Boolean(authStatus?.envPasscodeActive)}
-                  authFetch={authFetch}
-                  onUpdateSettings={handleUpdateSettings}
-                  onProfilesImported={loadState}
-                  onLogout={() => {
-                    void fetch('/api/auth/logout', {
-                      method: 'POST',
-                      credentials: 'same-origin',
-                      headers: { 'X-Requested-With': 'NexaBrowser' },
-                    });
-                    setToken(null);
-                    setWorkspaceVisible(false);
-                    setActiveWorkspaceProfileId(null);
-                    void checkAuthStatus(null);
-                  }}
-                />
-              )}
-            </motion.div>
-          )}
+                {activeNav === 'settings' && (
+                  <SettingsView
+                    settings={state.settings}
+                    envPasscodeActive={Boolean(authStatus?.envPasscodeActive)}
+                    authFetch={authFetch}
+                    onUpdateSettings={handleUpdateSettings}
+                    onProfilesImported={loadState}
+                    onLogout={() => {
+                      void fetch('/api/auth/logout', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: { 'X-Requested-With': 'NexaBrowser' },
+                      });
+                      setToken(null);
+                      setWorkspaceVisible(false);
+                      setActiveWorkspaceProfileId(null);
+                      void checkAuthStatus(null);
+                    }}
+                  />
+                )}
+              </motion.div>
+            )}
+          </Suspense>
         </main>
       </div>
 
       {/* Active Launched Browser Workspace */}
       {workspaceVisible && activeSessions.length > 0 && (
-        <ProfileBrowserWorkspace
-          openProfiles={activeSessions}
-          activeProfileId={activeWorkspaceProfileId}
-          authFetch={authFetch}
-          onSelectProfile={(id) => setActiveWorkspaceProfileId(id)}
-          onCloseProfile={handleCloseProfile}
-          onMinimizeWorkspace={() => setWorkspaceVisible(false)}
-          onUpdateProfile={handleUpdateRunningProfile}
-        />
+        <Suspense fallback={null}>
+          <ProfileBrowserWorkspace
+            openProfiles={activeSessions}
+            activeProfileId={activeWorkspaceProfileId}
+            authFetch={authFetch}
+            onSelectProfile={(id) => setActiveWorkspaceProfileId(id)}
+            onCloseProfile={handleCloseProfile}
+            onMinimizeWorkspace={() => setWorkspaceVisible(false)}
+            onUpdateProfile={handleUpdateRunningProfile}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Keyboard,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Shuffle,
   X,
@@ -12,6 +13,7 @@ import type {
   BrowserProfile,
   ExtensionItem,
   HumanTypingSpeed,
+  IpFraudCheckResult,
   ProfileGroup,
   ProxyCheckResult,
   ProxyMode,
@@ -23,6 +25,7 @@ import {
   calculateLeakScore,
   checkFingerprintConsistency,
   derivePlatformTagFromUserAgent,
+  evaluateProfileRisk,
   getDefaultHumanTyping,
   hardenProfileAntiLeak,
   looksLikeUserAgent,
@@ -42,6 +45,12 @@ interface ProfileEditorModalProps {
   authFetch: (url: string, init?: RequestInit) => Promise<Response>;
   onClose: () => void;
   onSave: (
+    profileData: Omit<
+      BrowserProfile,
+      'id' | 'serialNumber' | 'createdAt' | 'lastOpenedAt' | 'status' | 'trashed'
+    > & { id?: string },
+  ) => Promise<BrowserProfile | void>;
+  onSaveAndOpen?: (
     profileData: Omit<
       BrowserProfile,
       'id' | 'serialNumber' | 'createdAt' | 'lastOpenedAt' | 'status' | 'trashed'
@@ -128,7 +137,10 @@ function createEmptyDraft(
       cacheSizeMb: 0,
     },
     extensions: ['ext-cookie-editor'],
-    bookmarks: [{ title: 'HTTPBin Echo', url: 'https://httpbin.org/anything' }],
+    bookmarks: [
+      { title: 'Example.com', url: 'https://example.com' },
+      { title: 'Cloudflare Trace', url: 'https://1.1.1.1/cdn-cgi/trace' },
+    ],
     status: 'inactive',
     trashed: false,
     createdAt: '',
@@ -146,6 +158,7 @@ export default function ProfileEditorModal({
   authFetch,
   onClose,
   onSave,
+  onSaveAndOpen,
 }: ProfileEditorModalProps) {
   const [activeTab, setActiveTab] = useState<EditorTab>('fingerprint');
   const [draft, setDraft] = useState<BrowserProfile>(() =>
@@ -153,7 +166,9 @@ export default function ProfileEditorModal({
   );
   const [quickProxyPaste, setQuickProxyPaste] = useState('');
   const [checkingProxy, setCheckingProxy] = useState(false);
+  const [checkingFraud, setCheckingFraud] = useState(false);
   const [proxyCheckError, setProxyCheckError] = useState<string | null>(null);
+  const [fraudResult, setFraudResult] = useState<IpFraudCheckResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [autoSyncPlatformTag, setAutoSyncPlatformTag] = useState(true);
@@ -162,6 +177,7 @@ export default function ProfileEditorModal({
     if (!isOpen) return;
     setActiveTab(initialProfile ? 'general' : 'fingerprint');
     setProxyCheckError(null);
+    setFraudResult(null);
     setSaveError(null);
     setQuickProxyPaste('');
     if (initialProfile) {
@@ -200,6 +216,8 @@ export default function ProfileEditorModal({
     ],
   );
 
+  const riskAudit = useMemo(() => evaluateProfileRisk(draft), [draft]);
+
   if (!isOpen) return null;
 
   const handleQuickPasteChange = (val: string) => {
@@ -221,6 +239,49 @@ export default function ProfileEditorModal({
     }));
   };
 
+  const handleCheckFraud = async (overrideHost?: string) => {
+    const targetHost = (overrideHost ?? (draft.proxy.host || draft.proxy.resolvedIp)).trim();
+    if (!targetHost) {
+      setProxyCheckError('Enter a proxy host or IP first.');
+      return;
+    }
+    setCheckingFraud(true);
+    setProxyCheckError(null);
+    try {
+      const res = await authFetch('/api/proxy/fraud-check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ host: targetHost }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProxyCheckError(data.error || 'IP blacklist & fraud check failed.');
+        return;
+      }
+      const fraud = data as IpFraudCheckResult;
+      setFraudResult(fraud);
+      setDraft((prev) => ({
+        ...prev,
+        proxy: {
+          ...prev.proxy,
+          resolvedIp: fraud.ip,
+          isp: fraud.isp || prev.proxy.isp,
+          asn: fraud.asn || prev.proxy.asn,
+          fraudScore: fraud.riskScore,
+          fraudLevel: fraud.riskLevel,
+          blacklisted: fraud.blacklisted,
+          isDatacenterOrHosting: fraud.isDatacenterOrHosting,
+          fraudSignals: fraud.signals.map((s) => `${s.label}: ${s.detail}`),
+          lastFraudCheckAt: fraud.checkedAt,
+        },
+      }));
+    } catch {
+      setProxyCheckError('Failed to reach IP fraud checker API.');
+    } finally {
+      setCheckingFraud(false);
+    }
+  };
+
   const handleCheckProxy = async (overrideHost?: string, overridePort?: number | null) => {
     const targetHost = (overrideHost ?? draft.proxy.host).trim();
     const targetPort = overridePort !== undefined ? overridePort : draft.proxy.port;
@@ -231,23 +292,33 @@ export default function ProfileEditorModal({
     setCheckingProxy(true);
     setProxyCheckError(null);
     try {
-      const res = await authFetch('/api/proxy/check', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: draft.proxy.mode,
-          host: targetHost,
-          port: targetPort,
-          username: draft.proxy.username,
-          password: draft.proxy.password || '',
+      const [res, fraudRes] = await Promise.all([
+        authFetch('/api/proxy/check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: draft.proxy.mode,
+            host: targetHost,
+            port: targetPort,
+            username: draft.proxy.username,
+            password: draft.proxy.password || '',
+          }),
         }),
-      });
+        authFetch('/api/proxy/fraud-check', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ host: targetHost }),
+        }),
+      ]);
       const data = await res.json();
       if (!res.ok) {
         setProxyCheckError(data.error || 'Proxy connection test failed.');
         return;
       }
       const check = data as ProxyCheckResult;
+      const fraud = fraudRes.ok ? ((await fraudRes.json()) as IpFraudCheckResult) : null;
+      if (fraud) setFraudResult(fraud);
+
       setDraft((prev) => {
         const resolved = resolveLocaleFromGeo(
           check.countryCode,
@@ -275,6 +346,16 @@ export default function ProfileEditorModal({
             latencyMs: check.latencyMs,
             lastCheckedAt: new Date().toISOString(),
             checkNote: check.checkNote,
+            fraudScore: fraud ? fraud.riskScore : prev.proxy.fraudScore,
+            fraudLevel: fraud ? fraud.riskLevel : prev.proxy.fraudLevel,
+            blacklisted: fraud ? fraud.blacklisted : prev.proxy.blacklisted,
+            isDatacenterOrHosting: fraud
+              ? fraud.isDatacenterOrHosting
+              : prev.proxy.isDatacenterOrHosting,
+            fraudSignals: fraud
+              ? fraud.signals.map((s) => `${s.label}: ${s.detail}`)
+              : prev.proxy.fraudSignals,
+            lastFraudCheckAt: fraud ? fraud.checkedAt : prev.proxy.lastFraudCheckAt,
           },
           locale: {
             ...prev.locale,
@@ -379,30 +460,48 @@ export default function ProfileEditorModal({
     });
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const buildSavePayload = () => {
     const autoName =
       draft.name.trim() ||
       `${draft.fingerprint.os} · ${draft.proxy.city || draft.proxy.countryCode || 'Profile'}`;
+    return {
+      id: draft.id || undefined,
+      name: autoName,
+      groupId: draft.groupId,
+      platformAccount: draft.platformAccount.trim() || 'General',
+      notes: draft.notes,
+      proxy: draft.proxy,
+      fingerprint: draft.fingerprint,
+      locale: draft.locale,
+      cookieStorage: draft.cookieStorage,
+      extensions: draft.extensions,
+      bookmarks: draft.bookmarks,
+    };
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setSaving(true);
     setSaveError(null);
     try {
-      await onSave({
-        id: draft.id || undefined,
-        name: autoName,
-        groupId: draft.groupId,
-        platformAccount: draft.platformAccount.trim() || 'General',
-        notes: draft.notes,
-        proxy: draft.proxy,
-        fingerprint: draft.fingerprint,
-        locale: draft.locale,
-        cookieStorage: draft.cookieStorage,
-        extensions: draft.extensions,
-        bookmarks: draft.bookmarks,
-      });
+      await onSave(buildSavePayload());
       onClose();
     } catch (err) {
       setSaveError(err instanceof Error ? err.message : 'Failed to save profile.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveAndOpenClick = async () => {
+    if (!onSaveAndOpen) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSaveAndOpen(buildSavePayload());
+      onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save and start profile.');
     } finally {
       setSaving(false);
     }
@@ -700,19 +799,83 @@ export default function ProfileEditorModal({
                       </div>
                       <div className="text-slate-500 dark:text-slate-400">
                         {draft.proxy.checkNote ||
-                          'Tests real TCP connection and resolves GeoIP location, timezone, and language.'}
+                          'Tests real TCP connection, GeoIP location, DNSBL blacklist status, and fraud score.'}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={checkingProxy || !draft.proxy.host}
-                      onClick={() => handleCheckProxy()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${checkingProxy ? 'animate-spin' : ''}`} />
-                      {checkingProxy ? 'Testing...' : 'Test Proxy Connection'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checkingFraud || (!draft.proxy.host && !draft.proxy.resolvedIp)}
+                        onClick={() => handleCheckFraud()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:border-blue-400 hover:text-blue-600 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        <ShieldAlert className={`h-3.5 w-3.5 ${checkingFraud ? 'animate-spin' : ''}`} />
+                        {checkingFraud ? 'Scanning...' : 'IP Blacklist & Risk'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={checkingProxy || !draft.proxy.host}
+                        onClick={() => handleCheckProxy()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${checkingProxy ? 'animate-spin' : ''}`} />
+                        {checkingProxy ? 'Testing...' : 'Test Proxy & Fraud'}
+                      </button>
+                    </div>
                   </div>
+
+                  {(fraudResult || typeof draft.proxy.fraudScore === 'number') && (
+                    <div
+                      className={`space-y-2 rounded-lg border p-3.5 text-xs ${
+                        draft.proxy.blacklisted || (draft.proxy.fraudScore ?? 0) >= 55
+                          ? 'border-red-200 bg-red-50/70 text-red-950 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200'
+                          : (draft.proxy.fraudScore ?? 0) >= 25 || draft.proxy.isDatacenterOrHosting
+                            ? 'border-amber-200 bg-amber-50/70 text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/35 dark:text-amber-200'
+                            : 'border-emerald-200 bg-emerald-50/70 text-emerald-950 dark:border-emerald-900/50 dark:bg-emerald-950/35 dark:text-emerald-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <LiveSignalIndicator
+                          variant={
+                            draft.proxy.blacklisted || (draft.proxy.fraudScore ?? 0) >= 55
+                              ? 'red'
+                              : (draft.proxy.fraudScore ?? 0) >= 25 || draft.proxy.isDatacenterOrHosting
+                                ? 'amber'
+                                : 'green'
+                          }
+                          label={`IP Fraud Score: ${draft.proxy.fraudScore ?? 0}/100 (${
+                            draft.proxy.blacklisted
+                              ? 'BLACKLISTED'
+                              : (draft.proxy.fraudLevel || 'low').toUpperCase()
+                          })`}
+                          compact
+                        />
+                        {fraudResult?.reverseDns && (
+                          <span className="font-mono text-[11px] opacity-80">
+                            PTR: {fraudResult.reverseDns}
+                          </span>
+                        )}
+                      </div>
+                      {fraudResult ? (
+                        <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                          {fraudResult.signals.map((sig, i) => (
+                            <div key={i} className="text-[11px] opacity-90">
+                              <span className="font-semibold">{sig.label}:</span> {sig.detail}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        draft.proxy.fraudSignals &&
+                        draft.proxy.fraudSignals.length > 0 && (
+                          <div className="space-y-1 text-[11px] opacity-90">
+                            {draft.proxy.fraudSignals.map((sig, i) => (
+                              <div key={i}>{sig}</div>
+                            ))}
+                          </div>
+                        )
+                      )}
+                    </div>
+                  )}
 
                   {proxyCheckError && (
                     <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:border-amber-900/50 dark:bg-amber-950/50 dark:text-amber-300">
@@ -1704,6 +1867,60 @@ export default function ProfileEditorModal({
                 ))}
               </div>
 
+              {/* Unified Profile, UA, Proxy & IP Risk Signal Panel */}
+              <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                    Live Risk & Mismatch Signals
+                  </span>
+                  <LiveSignalIndicator
+                    variant={
+                      riskAudit.status === 'high'
+                        ? 'red'
+                        : riskAudit.status === 'medium'
+                          ? 'amber'
+                          : 'green'
+                    }
+                    label={`Risk ${riskAudit.riskScore}/100`}
+                    compact
+                  />
+                </div>
+                {riskAudit.items
+                  .filter((item) => item.severity !== 'ok')
+                  .slice(0, 4)
+                  .map((item) => (
+                    <div
+                      key={item.id}
+                      className={`flex items-start gap-2 rounded-md border px-2.5 py-2 text-[11px] ${
+                        item.severity === 'high'
+                          ? 'border-red-200 bg-red-50/80 text-red-900 dark:border-red-900/50 dark:bg-red-950/35 dark:text-red-200'
+                          : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/30 dark:text-amber-200'
+                      }`}
+                    >
+                      <AlertTriangle
+                        className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                          item.severity === 'high'
+                            ? 'text-red-600 dark:text-red-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      />
+                      <div>
+                        <div className="font-semibold">{item.title}</div>
+                        <div className="opacity-85">{item.detail}</div>
+                      </div>
+                    </div>
+                  ))}
+                {riskAudit.highCount === 0 && riskAudit.mediumCount === 0 && (
+                  <div className="flex items-start gap-2 rounded-md border border-emerald-200 bg-emerald-50/70 px-2.5 py-2 text-[11px] text-emerald-900 dark:border-emerald-900/40 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <div>
+                      <div className="font-medium">No UA, Proxy, or IP Risk Detected</div>
+                      <div className="opacity-85">All active configuration signals look clean.</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Consistency Audit */}
               <div className="space-y-2 border-t border-slate-200 pt-3 dark:border-slate-800">
                 <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
@@ -1732,19 +1949,29 @@ export default function ProfileEditorModal({
               </div>
             </div>
 
-            {/* Footer OK / Cancel matching reference */}
-            <div className="mt-5 flex items-center justify-start gap-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+            {/* Footer Actions */}
+            <div className="mt-5 flex flex-wrap items-center justify-start gap-2.5 border-t border-slate-200 pt-4 dark:border-slate-800">
+              {onSaveAndOpen && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSaveAndOpenClick}
+                  className="btn-3d rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {saving ? 'Starting...' : 'Save & Start'}
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={saving}
-                className="btn-3d rounded-lg bg-blue-600 px-6 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                className="btn-3d rounded-lg bg-blue-600 px-5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
               >
                 {saving ? 'Saving...' : 'OK'}
               </button>
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg border border-slate-300 bg-white px-5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 Cancel
               </button>

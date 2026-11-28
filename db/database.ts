@@ -42,6 +42,23 @@ db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_sto
 const schemaSql = fs.readFileSync(SCHEMA_PATH, 'utf8');
 db.exec(schemaSql);
 
+const proxyCols = new Set(
+  (db.prepare('PRAGMA table_info(proxies)').all() as Array<{ name: string }>).map((c) => c.name),
+);
+const proxyMigrations: Array<[string, string]> = [
+  ['fraud_score', 'ALTER TABLE proxies ADD COLUMN fraud_score INTEGER'],
+  ['fraud_level', 'ALTER TABLE proxies ADD COLUMN fraud_level TEXT'],
+  ['blacklisted', 'ALTER TABLE proxies ADD COLUMN blacklisted INTEGER NOT NULL DEFAULT 0'],
+  ['is_datacenter', 'ALTER TABLE proxies ADD COLUMN is_datacenter INTEGER NOT NULL DEFAULT 0'],
+  ['fraud_signals_json', "ALTER TABLE proxies ADD COLUMN fraud_signals_json TEXT NOT NULL DEFAULT '[]'"],
+  ['last_fraud_check_at', 'ALTER TABLE proxies ADD COLUMN last_fraud_check_at TEXT'],
+];
+for (const [col, sql] of proxyMigrations) {
+  if (!proxyCols.has(col)) {
+    db.exec(sql);
+  }
+}
+
 export const EXTENSIONS_CATALOG: ExtensionItem[] = [
   {
     id: 'ext-cookie-editor',
@@ -567,6 +584,22 @@ export function getFullState(): AppStatePayload {
     status: (String(r.status) as 'unchecked' | 'connected' | 'failed') || 'unchecked',
     latencyMs: r.latency_ms === null || r.latency_ms === undefined ? null : Number(r.latency_ms),
     lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+    fraudScore: r.fraud_score === null || r.fraud_score === undefined ? null : Number(r.fraud_score),
+    fraudLevel:
+      r.fraud_level === 'low' || r.fraud_level === 'medium' || r.fraud_level === 'high'
+        ? r.fraud_level
+        : null,
+    blacklisted: Number(r.blacklisted || 0) === 1,
+    isDatacenterOrHosting: Number(r.is_datacenter || 0) === 1,
+    fraudSignals: (() => {
+      try {
+        const arr = JSON.parse(String(r.fraud_signals_json || '[]'));
+        return Array.isArray(arr) ? arr.map(String) : [];
+      } catch {
+        return [];
+      }
+    })(),
+    lastFraudCheckAt: r.last_fraud_check_at ? String(r.last_fraud_check_at) : null,
   }));
 
   const profileRows = db

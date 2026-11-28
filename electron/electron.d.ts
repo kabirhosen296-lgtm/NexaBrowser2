@@ -36,6 +36,10 @@ declare module 'electron' {
       ) => void,
     ): void;
     clearCache(): Promise<void>;
+    clearStorageData?(options?: { storages?: string[] }): Promise<void>;
+    clearAuthCache?(): Promise<void>;
+    clearHostResolverCache?(): Promise<void>;
+    preconnect?(options: { url: string; numSockets?: number }): void;
   }
 
   export const session: {

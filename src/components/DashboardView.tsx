@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { Suspense, lazy, useMemo, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -15,9 +15,10 @@ import type {
   ProfileGroup,
   SavedProxy,
 } from '../types/profile';
-import { calculateLeakScore } from '../lib/fingerprint';
-import SecurityShield3D from './SecurityShield3D';
+import { calculateLeakScore, evaluateProfileRisk } from '../lib/fingerprint';
 import LiveSignalIndicator from './LiveSignalIndicator';
+
+const SecurityShield3D = lazy(() => import('./SecurityShield3D'));
 
 interface DashboardViewProps {
   profiles: BrowserProfile[];
@@ -55,13 +56,22 @@ export default function DashboardView({
   );
 
   const leakSummary = useMemo(() => {
-    const audits = nonTrashed.map((p) => ({ profile: p, audit: calculateLeakScore(p) }));
-    const protectedList = audits.filter((x) => x.audit.status === 'protected');
-    const riskyList = audits.filter((x) => x.audit.status !== 'protected');
+    const audits = nonTrashed.map((p) => ({
+      profile: p,
+      audit: calculateLeakScore(p),
+      risk: evaluateProfileRisk(p),
+    }));
+    const protectedList = audits.filter(
+      (x) => x.audit.status === 'protected' && x.risk.status === 'clean',
+    );
+    const riskyList = audits.filter(
+      (x) => x.audit.status !== 'protected' || x.risk.status !== 'clean',
+    );
+    const highRiskList = audits.filter((x) => x.risk.status === 'high');
     const avgScore = audits.length
       ? Math.round(audits.reduce((sum, x) => sum + x.audit.score, 0) / audits.length)
       : 100;
-    return { audits, protectedList, riskyList, avgScore };
+    return { audits, protectedList, riskyList, highRiskList, avgScore };
   }, [nonTrashed]);
 
   const browserBreakdown = useMemo(() => {
@@ -92,6 +102,7 @@ export default function DashboardView({
 
   const connectedProxies = proxies.filter((p) => p.status === 'connected').length;
   const failedProxies = proxies.filter((p) => p.status === 'failed').length;
+  const blacklistedProxies = proxies.filter((p) => p.blacklisted || p.fraudLevel === 'high').length;
 
   const handleHardenAll = async () => {
     if (!onHardenRiskyProfiles || leakSummary.riskyList.length === 0) return;
@@ -172,8 +183,12 @@ export default function DashboardView({
           </div>
           <div className="mt-2">
             <LiveSignalIndicator
-              variant={failedProxies > 0 ? 'red' : 'green'}
-              label={`${connectedProxies} Online · ${failedProxies} Offline`}
+              variant={failedProxies > 0 || blacklistedProxies > 0 ? 'red' : 'green'}
+              label={
+                blacklistedProxies > 0
+                  ? `${blacklistedProxies} Flagged · ${connectedProxies} Online`
+                  : `${connectedProxies} Online · ${failedProxies} Offline`
+              }
               compact
             />
           </div>
@@ -184,12 +199,18 @@ export default function DashboardView({
       <section className="card-3d overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-[#1E2433] dark:bg-[#10141F]">
         <div className="grid grid-cols-1 lg:grid-cols-12">
           <div className="border-b border-slate-200 p-4 lg:col-span-5 lg:border-r lg:border-b-0 dark:border-[#1E2433]">
-            <SecurityShield3D
-              healthyCount={leakSummary.protectedList.length + activeProfiles.length + connectedProxies}
-              alertCount={leakSummary.riskyList.length + failedProxies}
-              darkMode={darkMode}
-              heightClass="h-60 sm:h-64"
-            />
+            <Suspense
+              fallback={
+                <div className="h-60 sm:h-64 w-full animate-pulse rounded-xl bg-slate-100 dark:bg-[#111520]" />
+              }
+            >
+              <SecurityShield3D
+                healthyCount={leakSummary.protectedList.length + activeProfiles.length + connectedProxies}
+                alertCount={leakSummary.riskyList.length + failedProxies + blacklistedProxies}
+                darkMode={darkMode}
+                heightClass="h-60 sm:h-64"
+              />
+            </Suspense>
           </div>
 
           <div className="flex flex-col justify-between p-6 lg:col-span-7">
@@ -231,22 +252,30 @@ export default function DashboardView({
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-[#1E2433] dark:bg-[#0D1018]">
                 <LiveSignalIndicator
-                  variant={leakSummary.riskyList.length > 0 ? 'red' : 'green'}
-                  label={`${leakSummary.riskyList.length} Warning / Risk`}
+                  variant={
+                    leakSummary.highRiskList.length > 0
+                      ? 'red'
+                      : leakSummary.riskyList.length > 0
+                        ? 'amber'
+                        : 'green'
+                  }
+                  label={`${leakSummary.riskyList.length} Risk Signals`}
                   compact
                 />
                 <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  Missing proxy or unlocked WebRTC
+                  UA, Proxy, IP blacklist, or WebRTC alerts
                 </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 dark:border-[#1E2433] dark:bg-[#0D1018]">
                 <LiveSignalIndicator
-                  variant={failedProxies > 0 ? 'red' : 'green'}
-                  label={`${connectedProxies}/${proxies.length} Proxies`}
+                  variant={failedProxies > 0 || blacklistedProxies > 0 ? 'red' : 'green'}
+                  label={`${connectedProxies}/${proxies.length} Clean Proxies`}
                   compact
                 />
                 <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  Fail-closed gateway guard active
+                  {blacklistedProxies > 0
+                    ? `${blacklistedProxies} proxy IP flagged`
+                    : 'Fail-closed gateway guard active'}
                 </div>
               </div>
             </div>
@@ -415,7 +444,7 @@ export default function DashboardView({
             ) : (
               <div className="divide-y divide-slate-200 dark:divide-[#1E2433]">
                 {nonTrashed.slice(0, 4).map((p) => {
-                  const audit = calculateLeakScore(p);
+                  const risk = evaluateProfileRisk(p);
                   return (
                     <div
                       key={p.id}
@@ -432,8 +461,18 @@ export default function DashboardView({
                             compact
                           />
                           <LiveSignalIndicator
-                            variant={audit.status === 'protected' ? 'green' : 'red'}
-                            label={`${audit.score}% Safe`}
+                            variant={
+                              risk.status === 'high'
+                                ? 'red'
+                                : risk.status === 'medium'
+                                  ? 'amber'
+                                  : 'green'
+                            }
+                            label={
+                              risk.status === 'clean'
+                                ? 'Clean Signal'
+                                : `Risk ${risk.riskScore}/100`
+                            }
                             compact
                           />
                         </div>

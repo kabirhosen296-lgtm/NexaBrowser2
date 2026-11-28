@@ -44,6 +44,32 @@ interface BrowserTab {
   error?: string | null;
 }
 
+const ProfileClock = React.memo(function ProfileClock({ timezone }: { timezone: string }) {
+  const [tick, setTick] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const formatted = useMemo(() => {
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: timezone || 'UTC',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        weekday: 'short',
+      }).format(new Date(tick));
+    } catch {
+      return 'Invalid TZ';
+    }
+  }, [timezone, tick]);
+
+  return <>{formatted}</>;
+});
+
+const INSPECT_CACHE_TTL_MS = 30_000;
+
 export default function ProfileBrowserWorkspace({
   openProfiles,
   activeProfileId,
@@ -66,7 +92,6 @@ export default function ProfileBrowserWorkspace({
   const [newBookmarkTitle, setNewBookmarkTitle] = useState('');
   const [newBookmarkUrl, setNewBookmarkUrl] = useState('');
   const [copiedExport, setCopiedExport] = useState(false);
-  const [nowTick, setNowTick] = useState(() => Date.now());
   const [desktopNotice, setDesktopNotice] = useState<string | null>(null);
   const [typingInput, setTypingInput] = useState(
     'Full Name: Alex Mercer\nEmail: alex.mercer@storefront-ops.com\nCompany: Northstar Goods LLC',
@@ -74,12 +99,18 @@ export default function ProfileBrowserWorkspace({
   const [typingOutput, setTypingOutput] = useState('');
   const [isTypingPreview, setIsTypingPreview] = useState(false);
   const typingCancelRef = React.useRef(false);
+  const abortControllersRef = React.useRef<Record<string, AbortController>>({});
+  const inspectCacheRef = React.useRef<
+    Map<string, { result: WebInspectResult; cachedAt: number }>
+  >(new Map());
 
   const hasElectronBridge = typeof window !== 'undefined' && Boolean(window.nexaDesktop);
 
   useEffect(() => {
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
+    const controllers = abortControllersRef.current;
+    return () => {
+      Object.values(controllers).forEach((c) => c.abort());
+    };
   }, []);
 
   useEffect(() => {
@@ -107,7 +138,33 @@ export default function ProfileBrowserWorkspace({
       if (prev[activeProfile.id]) return prev;
       return { ...prev, [activeProfile.id]: 'tab-fp' };
     });
-  }, [activeProfile]);
+
+    const firstBookmark = activeProfile.bookmarks?.find((b) => /^https?:\/\//i.test(b.url));
+    const canFetchSafely =
+      activeProfile.proxy.mode !== 'direct' || activeProfile.fingerprint.strictLeakGuard === false;
+    if (firstBookmark && canFetchSafely) {
+      const cacheKey = `${activeProfile.id}::${firstBookmark.url}`;
+      const existing = inspectCacheRef.current.get(cacheKey);
+      if (!existing || Date.now() - existing.cachedAt >= INSPECT_CACHE_TTL_MS) {
+        const timer = window.setTimeout(() => {
+          void authFetch('/api/browser/inspect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ profileId: activeProfile.id, url: firstBookmark.url }),
+          })
+            .then(async (r) => {
+              if (!r.ok) return;
+              const data = (await r.json()) as WebInspectResult;
+              if (data.ok) {
+                inspectCacheRef.current.set(cacheKey, { result: data, cachedAt: Date.now() });
+              }
+            })
+            .catch(() => {});
+        }, 120);
+        return () => window.clearTimeout(timer);
+      }
+    }
+  }, [activeProfile, authFetch]);
 
   const currentTabs = activeProfile ? tabsByProfile[activeProfile.id] || [] : [];
   const currentTabId = activeProfile ? activeTabByProfile[activeProfile.id] || '' : '';
@@ -135,26 +192,18 @@ export default function ProfileBrowserWorkspace({
 
   if (!activeProfile) return null;
 
-  const profileClock = (() => {
-    try {
-      return new Intl.DateTimeFormat('en-US', {
-        timeZone: activeProfile.locale.timezone || 'UTC',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        weekday: 'short',
-      }).format(new Date(nowTick));
-    } catch {
-      return 'Invalid TZ';
-    }
-  })();
-
-  const navigateTab = async (rawTarget: string, tabIdOverride?: string) => {
+  const navigateTab = async (rawTarget: string, tabIdOverride?: string, bypassCache = false) => {
     const target = rawTarget.trim();
     if (!target || !activeProfile) return;
 
     const targetTabId = tabIdOverride || currentTab?.id;
     if (!targetTabId) return;
+
+    const prevController = abortControllersRef.current[targetTabId];
+    if (prevController) {
+      prevController.abort();
+      delete abortControllersRef.current[targetTabId];
+    }
 
     if (target.startsWith('about:')) {
       const label =
@@ -170,7 +219,7 @@ export default function ProfileBrowserWorkspace({
       setTabsByProfile((prev) => ({
         ...prev,
         [activeProfile.id]: (prev[activeProfile.id] || []).map((t) =>
-          t.id === targetTabId ? { ...t, url: target, title: label, error: null } : t,
+          t.id === targetTabId ? { ...t, url: target, title: label, loading: false, error: null } : t,
         ),
       }));
       setAddressInput(target);
@@ -179,6 +228,32 @@ export default function ProfileBrowserWorkspace({
 
     const normalizedUrl = /^https?:\/\//i.test(target) ? target : `https://${target}`;
     setAddressInput(normalizedUrl);
+
+    const cacheKey = `${activeProfile.id}::${normalizedUrl}`;
+    const cached = !bypassCache ? inspectCacheRef.current.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.cachedAt < INSPECT_CACHE_TTL_MS) {
+      setTabsByProfile((prev) => ({
+        ...prev,
+        [activeProfile.id]: (prev[activeProfile.id] || []).map((t) =>
+          t.id === targetTabId
+            ? {
+                ...t,
+                url: normalizedUrl,
+                loading: false,
+                title:
+                  cached.result.pageTitle ||
+                  normalizedUrl.replace(/^https?:\/\//, '').split('/')[0],
+                inspectResult: cached.result,
+                error: cached.result.error || null,
+              }
+            : t,
+        ),
+      }));
+      return;
+    }
+
+    const controller = new AbortController();
+    abortControllersRef.current[targetTabId] = controller;
 
     setTabsByProfile((prev) => ({
       ...prev,
@@ -199,9 +274,21 @@ export default function ProfileBrowserWorkspace({
       const res = await authFetch('/api/browser/inspect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profileId: activeProfile.id, url: normalizedUrl }),
+        body: JSON.stringify({
+          profileId: activeProfile.id,
+          url: normalizedUrl,
+          bypassCache,
+        }),
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
       const data = (await res.json()) as WebInspectResult & { error?: string };
+      if (res.ok && data.ok) {
+        if (inspectCacheRef.current.size >= 50) {
+          inspectCacheRef.current.clear();
+        }
+        inspectCacheRef.current.set(cacheKey, { result: data, cachedAt: Date.now() });
+      }
       setTabsByProfile((prev) => ({
         ...prev,
         [activeProfile.id]: (prev[activeProfile.id] || []).map((t) =>
@@ -216,7 +303,8 @@ export default function ProfileBrowserWorkspace({
             : t,
         ),
       }));
-    } catch {
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setTabsByProfile((prev) => ({
         ...prev,
         [activeProfile.id]: (prev[activeProfile.id] || []).map((t) =>
@@ -225,6 +313,10 @@ export default function ProfileBrowserWorkspace({
             : t,
         ),
       }));
+    } finally {
+      if (abortControllersRef.current[targetTabId] === controller) {
+        delete abortControllersRef.current[targetTabId];
+      }
     }
   };
 
@@ -236,11 +328,16 @@ export default function ProfileBrowserWorkspace({
     }));
     setActiveTabByProfile((prev) => ({ ...prev, [activeProfile.id]: id }));
     if (!initialUrl.startsWith('about:')) {
-      navigateTab(initialUrl, id);
+      void navigateTab(initialUrl, id);
     }
   };
 
   const closeTab = (tabId: string) => {
+    const inflight = abortControllersRef.current[tabId];
+    if (inflight) {
+      inflight.abort();
+      delete abortControllersRef.current[tabId];
+    }
     const list = currentTabs.filter((t) => t.id !== tabId);
     if (list.length === 0) {
       const fallback: BrowserTab = {
@@ -494,7 +591,7 @@ export default function ProfileBrowserWorkspace({
           })}
           <button
             type="button"
-            onClick={() => openNewTab('https://httpbin.org/anything', 'Header Test')}
+            onClick={() => openNewTab('https://example.com', 'Example.com')}
             className="mb-1 rounded-md p-1.5 text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
             title="New Inspector Tab"
           >
@@ -524,7 +621,7 @@ export default function ProfileBrowserWorkspace({
               </button>
               <button
                 type="button"
-                onClick={() => currentTab && navigateTab(currentTab.url)}
+                onClick={() => currentTab && navigateTab(currentTab.url, currentTab.id, true)}
                 className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
                 title="Reload"
               >
@@ -566,7 +663,7 @@ export default function ProfileBrowserWorkspace({
               </span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">
-                {activeProfile.locale.timezone} ({profileClock})
+                {activeProfile.locale.timezone} (<ProfileClock timezone={activeProfile.locale.timezone} />)
               </span>
               <span aria-hidden="true">·</span>
               <span className="font-mono">{activeProfile.locale.languages[0]}</span>
@@ -668,7 +765,7 @@ export default function ProfileBrowserWorkspace({
                       ['WebGL Vendor', activeProfile.fingerprint.webglVendor],
                       ['WebGL Renderer', activeProfile.fingerprint.webglRenderer],
                       ['Proxy IP & Region', `${activeProfile.proxy.resolvedIp || activeProfile.proxy.host || 'Direct'} · ${activeProfile.proxy.city || 'Local'}, ${activeProfile.proxy.country || 'Direct'}`],
-                      ['Timezone', `${activeProfile.locale.timezone} (${profileClock})`],
+                      ['Timezone', activeProfile.locale.timezone],
                       ['Accept-Language', activeProfile.locale.acceptLanguage],
                       ['Geolocation', `${activeProfile.locale.latitude.toFixed(4)}, ${activeProfile.locale.longitude.toFixed(4)} (±${activeProfile.locale.accuracy}m)`],
                       ['Cookie Storage', `${activeProfile.cookieStorage.partitionKey} (${activeProfile.cookieStorage.cookiesCount} cookies · ${activeProfile.cookieStorage.cacheSizeMb} MB cache)`],
@@ -762,18 +859,25 @@ export default function ProfileBrowserWorkspace({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => openNewTab('https://httpbin.org/anything', 'HTTPBin Echo')}
+                        onClick={() => openNewTab('https://example.com', 'Example.com')}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-xs font-medium text-white hover:bg-blue-700"
                       >
                         <Globe className="h-3.5 w-3.5" />
-                        Test on httpbin.org/anything
+                        Fetch example.com
                       </button>
                       <button
                         type="button"
-                        onClick={() => openNewTab('https://example.com', 'Example.com')}
+                        onClick={() => openNewTab('https://1.1.1.1/cdn-cgi/trace', 'Cloudflare Trace')}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                       >
-                        Fetch example.com
+                        Cloudflare Trace
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openNewTab('https://httpbin.org/anything', 'HTTPBin Echo')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        Test on httpbin.org/anything
                       </button>
                     </div>
                   </div>

@@ -61,6 +61,8 @@ interface DesktopProfilePayload {
 }
 
 const activeProfileWindows = new Map<string, BrowserWindow>();
+const configuredPartitions = new Set<string>();
+const partitionPolicies = new Map<string, DesktopProfilePayload>();
 let controlWindow: BrowserWindow | null = null;
 let embeddedServerProcess: ChildProcess | null = null;
 let activeServerUrl = process.env.NEXA_SERVER_URL || 'http://127.0.0.1:3000';
@@ -228,6 +230,7 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
   // Isolates cookies, localStorage, IndexedDB, browsing history, and HTTP cache on disk.
   const partition = payload.partitionKey || `persist:${payload.id.toLowerCase()}`;
   const profileSession = session.fromPartition(partition, { cache: true });
+  partitionPolicies.set(partition, payload);
 
   // Configure isolated proxy rules for this profile's session only
   if (payload.proxy.mode !== 'direct' && payload.proxy.host && payload.proxy.port) {
@@ -240,33 +243,38 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
     await profileSession.setProxy({ proxyRules: 'direct://' });
   }
 
-  // Apply documented User-Agent & Accept-Language headers on every outbound request in this session
-  profileSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    const headers = { ...details.requestHeaders };
-    delete headers['X-Client-Data'];
-    if (payload.userAgent) headers['User-Agent'] = payload.userAgent;
-    if (payload.acceptLanguage) headers['Accept-Language'] = payload.acceptLanguage;
-    if (payload.doNotTrack === '1') headers['DNT'] = '1';
-    callback({ requestHeaders: headers });
-  });
+  // Attach request/permission hooks once per partition reading live policy
+  if (!configuredPartitions.has(partition)) {
+    configuredPartitions.add(partition);
+    const blockedHardwarePerms = new Set(['usb', 'hid', 'serial', 'midi', 'midiSysex', 'pointerLock', 'notifications']);
 
-  // Enforce Geolocation / Hardware / Media permissions per profile security policy
-  const blockedHardwarePerms = new Set(['usb', 'hid', 'serial', 'midi', 'midiSysex', 'pointerLock', 'notifications']);
-  profileSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    if (permission === 'geolocation') {
-      callback(payload.geoPermission === 'allow');
-      return;
-    }
-    if (permission === 'media' && payload.webrtcMode === 'disabled') {
-      callback(false);
-      return;
-    }
-    if (payload.strictLeakGuard !== false && blockedHardwarePerms.has(permission)) {
-      callback(false);
-      return;
-    }
-    callback(true);
-  });
+    profileSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      const activePolicy = partitionPolicies.get(partition) || payload;
+      const headers = { ...details.requestHeaders };
+      delete headers['X-Client-Data'];
+      if (activePolicy.userAgent) headers['User-Agent'] = activePolicy.userAgent;
+      if (activePolicy.acceptLanguage) headers['Accept-Language'] = activePolicy.acceptLanguage;
+      if (activePolicy.doNotTrack === '1') headers['DNT'] = '1';
+      callback({ requestHeaders: headers });
+    });
+
+    profileSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      const activePolicy = partitionPolicies.get(partition) || payload;
+      if (permission === 'geolocation') {
+        callback(activePolicy.geoPermission === 'allow');
+        return;
+      }
+      if (permission === 'media' && activePolicy.webrtcMode === 'disabled') {
+        callback(false);
+        return;
+      }
+      if (activePolicy.strictLeakGuard !== false && blockedHardwarePerms.has(permission)) {
+        callback(false);
+        return;
+      }
+      callback(true);
+    });
+  }
 
   const encodedProfile = Buffer.from(
     JSON.stringify({
@@ -298,6 +306,7 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
     width: Math.min(Math.max(payload.screenWidth || 1280, 400), 1920),
     height: Math.min(Math.max(payload.screenHeight || 800, 500), 1200),
     title: `${payload.name} (${payload.id}) — NexaBrowser`,
+    backgroundColor: '#ffffff',
     webPreferences: {
       partition,
       preload: resolvePreloadScript('profile-preload'),
@@ -355,9 +364,10 @@ async function launchIsolatedChromiumProfile(payload: DesktopProfilePayload) {
   const safeStartUrl =
     payload.startUrl && isSafeHttpUrl(payload.startUrl)
       ? payload.startUrl
-      : 'https://httpbin.org/anything';
+      : 'https://example.com';
   activeProfileWindows.set(payload.id, profileWin);
-  await profileWin.loadURL(safeStartUrl);
+  profileSession.preconnect?.({ url: safeStartUrl, numSockets: 2 });
+  void profileWin.loadURL(safeStartUrl).catch(() => {});
   return { ok: true, reused: false, partition };
 }
 
@@ -417,6 +427,57 @@ app.whenReady().then(async () => {
       win.close();
     }
     activeProfileWindows.delete(String(profileId));
+    return { ok: true };
+  });
+
+  ipcMain.handle('nexa:wipe-profile', async (_event, rawArg) => {
+    const arg = (rawArg || {}) as { partitionKey?: string; profileId?: string };
+    const profileId = String(arg.profileId || '').trim();
+    const rawPartition = String(arg.partitionKey || '').trim();
+
+    if (profileId) {
+      const win = activeProfileWindows.get(profileId);
+      if (win && !win.isDestroyed()) {
+        win.close();
+      }
+      activeProfileWindows.delete(profileId);
+    }
+
+    const safePartition = /^[a-zA-Z0-9:_-]{2,80}$/.test(rawPartition)
+      ? rawPartition
+      : profileId && /^[a-zA-Z0-9_-]{2,60}$/.test(profileId)
+        ? `persist:${profileId.toLowerCase()}`
+        : '';
+
+    if (safePartition) {
+      partitionPolicies.delete(safePartition);
+      configuredPartitions.delete(safePartition);
+      try {
+        const targetSession = session.fromPartition(safePartition, { cache: true });
+        await Promise.allSettled([
+          targetSession.clearStorageData ? targetSession.clearStorageData() : Promise.resolve(),
+          targetSession.clearCache(),
+          targetSession.clearAuthCache ? targetSession.clearAuthCache() : Promise.resolve(),
+          targetSession.clearHostResolverCache ? targetSession.clearHostResolverCache() : Promise.resolve(),
+        ]);
+      } catch {
+        // Ignore session clear errors if partition was never opened
+      }
+
+      const folderName = safePartition.replace(/^persist:/i, '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (folderName) {
+        const partitionsBaseDir = path.resolve(app.getPath('userData'), 'Partitions');
+        const targetDir = path.resolve(partitionsBaseDir, folderName);
+        if (targetDir.startsWith(partitionsBaseDir + path.sep) && fs.existsSync(targetDir)) {
+          try {
+            fs.rmSync(targetDir, { recursive: true, force: true });
+          } catch {
+            // Directory may briefly be locked on Windows right after window close; storage already cleared above
+          }
+        }
+      }
+    }
+
     return { ok: true };
   });
 

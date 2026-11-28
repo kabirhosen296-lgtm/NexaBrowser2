@@ -2,7 +2,7 @@ import React from 'react';
 import { motion } from 'motion/react';
 
 interface LiveSignalIndicatorProps {
-  variant: 'green' | 'red';
+  variant: 'green' | 'red' | 'amber';
   label: string;
   compact?: boolean;
 }
@@ -13,10 +13,13 @@ export default function LiveSignalIndicator({
   compact = false,
 }: LiveSignalIndicatorProps) {
   const isGreen = variant === 'green';
-  const strokeColor = isGreen ? '#10B981' : '#EF4444';
+  const isAmber = variant === 'amber';
+  const strokeColor = isGreen ? '#10B981' : isAmber ? '#F59E0B' : '#EF4444';
   const textClass = isGreen
     ? 'text-emerald-600 dark:text-emerald-400'
-    : 'text-red-600 dark:text-red-400';
+    : isAmber
+      ? 'text-amber-600 dark:text-amber-400'
+      : 'text-red-600 dark:text-red-400';
 
   return (
     <span

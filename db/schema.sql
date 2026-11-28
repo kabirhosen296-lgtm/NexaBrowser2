@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS proxies (
   status TEXT NOT NULL DEFAULT 'unchecked' CHECK (status IN ('unchecked', 'connected', 'failed')),
   latency_ms INTEGER,
   last_checked_at TEXT,
+  fraud_score INTEGER,
+  fraud_level TEXT,
+  blacklisted INTEGER NOT NULL DEFAULT 0,
+  is_datacenter INTEGER NOT NULL DEFAULT 0,
+  fraud_signals_json TEXT NOT NULL DEFAULT '[]',
+  last_fraud_check_at TEXT,
   created_at TEXT NOT NULL
 );
 

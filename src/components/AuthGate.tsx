@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ArrowRight, Globe, Layers, Lock, Moon, ShieldCheck, Sun, UserPlus } from 'lucide-react';
 import type { AuthStatus, ThemeMode } from '../types/profile';
-import SecurityShield3D from './SecurityShield3D';
 import LiveSignalIndicator from './LiveSignalIndicator';
+
+const SecurityShield3D = lazy(() => import('./SecurityShield3D'));
 
 interface AuthGateProps {
   authStatus: AuthStatus;
@@ -145,12 +146,18 @@ export default function AuthGate({
 
             {/* Interactive Three.js WebGL 3D Core */}
             <div className="my-5 overflow-hidden rounded-xl border border-slate-200 dark:border-[#1E2433]">
-              <SecurityShield3D
-                healthyCount={isSignUp ? 4 : 3}
-                alertCount={isSignUp ? 0 : 1}
-                darkMode={theme === 'dark'}
-                heightClass="h-60 sm:h-64"
-              />
+              <Suspense
+                fallback={
+                  <div className="h-60 sm:h-64 w-full animate-pulse bg-slate-100 dark:bg-[#111520]" />
+                }
+              >
+                <SecurityShield3D
+                  healthyCount={isSignUp ? 4 : 3}
+                  alertCount={isSignUp ? 0 : 1}
+                  darkMode={theme === 'dark'}
+                  heightClass="h-60 sm:h-64"
+                />
+              </Suspense>
             </div>
 
             {/* Live Red & Green Shield Telemetry */}

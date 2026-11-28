@@ -6,7 +6,9 @@ import type {
   HumanTypingConfig,
   LocationLocaleConfig,
   OsType,
+  ProfileRiskAudit,
   ProxyMode,
+  RiskSignalItem,
 } from '../types/profile';
 
 export interface CountryLocaleMeta {
@@ -823,11 +825,15 @@ export function buildElectronLaunchConfig(profile: BrowserProfile): string {
           username: '',
         };
 
+  const defaultStartUrl =
+    profile.bookmarks?.find((b) => /^https?:\/\//i.test(b.url))?.url || 'https://example.com';
+
   return JSON.stringify(
     {
       id: profile.id,
       name: profile.name,
       partitionKey: profile.cookieStorage.partitionKey,
+      startUrl: defaultStartUrl,
       proxy: safeProxy,
       userAgent: profile.fingerprint.userAgent,
       platform: profile.fingerprint.platform,
@@ -943,6 +949,236 @@ export function hardenProfileAntiLeak(profile: BrowserProfile): BrowserProfile {
       latitude: geo.latitude,
       longitude: geo.longitude,
     },
+  };
+}
+
+export function evaluateProfileRisk(profile: BrowserProfile): ProfileRiskAudit {
+  const items: RiskSignalItem[] = [];
+  let riskPoints = 0;
+
+  const fp = profile.fingerprint;
+  const prx = profile.proxy;
+  const loc = profile.locale;
+
+  // 1. Proxy & IP Blacklist Checks
+  const hasProxy = prx.mode !== 'direct' && Boolean(prx.host?.trim()) && Boolean(prx.port);
+  if (!hasProxy) {
+    riskPoints += 35;
+    items.push({
+      id: 'proxy-missing',
+      category: 'proxy',
+      severity: 'high',
+      title: 'No Proxy Configured (Direct IP)',
+      detail: 'Direct connection exposes host IP address.',
+    });
+  } else if (prx.status === 'failed') {
+    riskPoints += 35;
+    items.push({
+      id: 'proxy-failed',
+      category: 'proxy',
+      severity: 'high',
+      title: 'Proxy Connection Failed',
+      detail: `${prx.host}:${prx.port} failed TCP/tunnel verification.`,
+    });
+  } else if (prx.status === 'unchecked') {
+    riskPoints += 12;
+    items.push({
+      id: 'proxy-unchecked',
+      category: 'proxy',
+      severity: 'medium',
+      title: 'Proxy Not Tested Yet',
+      detail: 'Run Proxy & IP Blacklist check before launching.',
+    });
+  } else {
+    items.push({
+      id: 'proxy-ok',
+      category: 'proxy',
+      severity: 'ok',
+      title: 'Proxy Tunnel Verified',
+      detail: `${prx.mode.toUpperCase()} · ${prx.resolvedIp || prx.host}`,
+    });
+  }
+
+  if (prx.blacklisted) {
+    riskPoints += 45;
+    items.push({
+      id: 'ip-blacklist',
+      category: 'ip',
+      severity: 'high',
+      title: 'IP Listed on DNSBL Blacklist',
+      detail: prx.fraudSignals?.[0] || 'Proxy IP flagged on public blocklists.',
+    });
+  } else if (typeof prx.fraudScore === 'number') {
+    if (prx.fraudScore >= 55) {
+      riskPoints += 35;
+      items.push({
+        id: 'ip-high-fraud',
+        category: 'ip',
+        severity: 'high',
+        title: `High IP Risk Score (${prx.fraudScore}/100)`,
+        detail: prx.fraudSignals?.join(' · ') || 'Hosting / flagged IP reputation.',
+      });
+    } else if (prx.fraudScore >= 25 || prx.isDatacenterOrHosting) {
+      riskPoints += 18;
+      items.push({
+        id: 'ip-datacenter',
+        category: 'ip',
+        severity: 'medium',
+        title: `Datacenter / Medium IP Score (${prx.fraudScore}/100)`,
+        detail: prx.isp ? `ISP: ${prx.isp}` : 'Detected hosting/cloud ASN.',
+      });
+    } else {
+      items.push({
+        id: 'ip-clean',
+        category: 'ip',
+        severity: 'ok',
+        title: `Clean IP Reputation (${prx.fraudScore}/100)`,
+        detail: 'No DNSBL blacklist hits detected.',
+      });
+    }
+  }
+
+  // 2. User-Agent Validity & Consistency Checks
+  if (!looksLikeUserAgent(fp.userAgent)) {
+    riskPoints += 35;
+    items.push({
+      id: 'ua-invalid',
+      category: 'ua',
+      severity: 'high',
+      title: 'Invalid or Incomplete User-Agent',
+      detail: 'User-Agent string does not match standard browser syntax.',
+    });
+  } else {
+    const majorVer = Number(fp.browserVersion.split('.')[0] || '0');
+    if (majorVer > 0 && fp.browserName !== 'Safari' && majorVer < 115) {
+      riskPoints += 15;
+      items.push({
+        id: 'ua-outdated',
+        category: 'ua',
+        severity: 'medium',
+        title: `Outdated Browser Version (${fp.browserName} ${majorVer})`,
+        detail: 'Older browser versions increase mismatch signals.',
+      });
+    }
+  }
+
+  const expectedPlatformMap: Record<OsType, string[]> = {
+    'Windows 11': ['Win32'],
+    'Windows 10': ['Win32'],
+    macOS: ['MacIntel'],
+    Linux: ['Linux x86_64', 'Linux i686'],
+    Android: ['Linux armv8l', 'Linux aarch64'],
+    iOS: ['iPhone', 'iPad'],
+  };
+  const validPlatforms = expectedPlatformMap[fp.os] || [];
+  if (validPlatforms.length > 0 && !validPlatforms.includes(fp.platform)) {
+    riskPoints += 28;
+    items.push({
+      id: 'ua-platform-mismatch',
+      category: 'ua',
+      severity: 'high',
+      title: 'User-Agent / navigator.platform Mismatch',
+      detail: `${fp.os} expects ${validPlatforms.join(' or ')}, got "${fp.platform}".`,
+    });
+  }
+
+  const isAppleOs = fp.os === 'macOS' || fp.os === 'iOS';
+  const hasAppleGpu = /Apple/i.test(fp.webglRenderer) || /Apple/i.test(fp.webglVendor);
+  if ((isAppleOs && !hasAppleGpu) || (!isAppleOs && hasAppleGpu)) {
+    riskPoints += 25;
+    items.push({
+      id: 'ua-webgl-mismatch',
+      category: 'fingerprint',
+      severity: 'high',
+      title: 'WebGL GPU Mismatches User-Agent OS',
+      detail: `${fp.os} hardware conflicts with "${fp.webglVendor} / ${fp.webglRenderer}".`,
+    });
+  }
+
+  const isMobileOs = fp.os === 'Android' || fp.os === 'iOS';
+  if (isMobileOs && (fp.screenWidth > 1100 || fp.maxTouchPoints === 0)) {
+    riskPoints += 18;
+    items.push({
+      id: 'ua-mobile-screen',
+      category: 'fingerprint',
+      severity: 'medium',
+      title: 'Mobile UA with Desktop Screen/Touch',
+      detail: `${fp.os} profile has ${fp.screenWidth}px width and ${fp.maxTouchPoints} touch points.`,
+    });
+  } else if (!isMobileOs && fp.maxTouchPoints > 0 && fp.screenWidth < 600) {
+    riskPoints += 18;
+    items.push({
+      id: 'ua-desktop-screen',
+      category: 'fingerprint',
+      severity: 'medium',
+      title: 'Desktop UA with Mobile Viewport',
+      detail: `${fp.os} profile has small viewport (${fp.screenWidth}x${fp.screenHeight}).`,
+    });
+  }
+
+  // 3. WebRTC, Strict Leak Guard & Locale Checks
+  if (fp.webrtcMode === 'real') {
+    riskPoints += 30;
+    items.push({
+      id: 'webrtc-real',
+      category: 'fingerprint',
+      severity: 'high',
+      title: 'WebRTC IP Leak Risk',
+      detail: 'WebRTC is set to Real — switch to Disabled or Disable UDP.',
+    });
+  }
+  if (fp.strictLeakGuard === false) {
+    riskPoints += 15;
+    items.push({
+      id: 'strict-guard-off',
+      category: 'fingerprint',
+      severity: 'medium',
+      title: 'Strict Anti-Leak Guard Disabled',
+      detail: 'Enable Strict Leak Guard to block unproxied fallback.',
+    });
+  }
+  if (hasProxy && prx.timezone && prx.timezone !== 'UTC' && loc.timezone !== prx.timezone) {
+    riskPoints += 25;
+    items.push({
+      id: 'locale-tz-mismatch',
+      category: 'locale',
+      severity: 'high',
+      title: 'Timezone Mismatch with Proxy IP',
+      detail: `Profile uses ${loc.timezone}, while proxy IP resolves to ${prx.timezone}.`,
+    });
+  }
+  const expectedGeo = COUNTRY_LOCALE_MAP[(prx.countryCode || '').toUpperCase()];
+  if (hasProxy && expectedGeo) {
+    const expLang = expectedGeo.languages[0]?.split('-')[0];
+    const curLang = loc.languages[0]?.split('-')[0];
+    if (expLang && curLang && expLang !== curLang) {
+      riskPoints += 14;
+      items.push({
+        id: 'locale-lang-mismatch',
+        category: 'locale',
+        severity: 'medium',
+        title: 'Language Differs from Proxy Country',
+        detail: `${expectedGeo.name} expects "${expectedGeo.languages[0]}", profile sends "${loc.languages[0]}".`,
+      });
+    }
+  }
+
+  const clampedScore = Math.min(100, riskPoints);
+  const highCount = items.filter((i) => i.severity === 'high').length;
+  const mediumCount = items.filter((i) => i.severity === 'medium').length;
+  const status: ProfileRiskAudit['status'] =
+    highCount > 0 || clampedScore >= 50
+      ? 'high'
+      : mediumCount > 0 || clampedScore >= 15
+        ? 'medium'
+        : 'clean';
+
+  return {
+    riskScore: clampedScore,
+    status,
+    highCount,
+    mediumCount,
+    items,
   };
 }
 
