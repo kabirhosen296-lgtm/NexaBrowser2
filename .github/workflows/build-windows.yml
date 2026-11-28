@@ -36,20 +36,30 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npm run electron:build:win
 
-      - name: Upload Windows EXE Artifacts
+      - name: Upload Setup EXE Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NexaBrowser-Windows-x64
-          path: |
-            release/*.exe
-            release/*.blockmap
+          name: NexaBrowser-Setup-x64
+          compression-level: 0
+          path: release/NexaBrowser-Setup-*.exe
           if-no-files-found: error
 
-      - name: Create GitHub Release (on version tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload Portable EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NexaBrowser-Portable-x64
+          compression-level: 0
+          path: release/NexaBrowser-Portable-*.exe
+          if-no-files-found: error
+
+      - name: Publish Direct EXE to GitHub Release
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'NexaBrowser Latest Windows Build' }}
+          make_latest: true
           files: |
-            release/*.exe
+            release/NexaBrowser-Setup-*.exe
+            release/NexaBrowser-Portable-*.exe
