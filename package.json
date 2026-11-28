@@ -1,5 +1,7 @@
 {
   "name": "nexabrowser",
+  "description": "NexaBrowser Multi-Profile Desktop Browser Manager",
+  "author": "NexaBrowser",
   "private": true,
   "version": "1.0.0",
   "type": "module",
