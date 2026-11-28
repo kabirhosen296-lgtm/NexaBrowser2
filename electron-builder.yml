@@ -2,6 +2,8 @@ appId: com.nexabrowser.desktop
 productName: NexaBrowser
 copyright: Copyright © 2026 NexaBrowser
 npmRebuild: false
+forceCodeSigning: false
+publish: null
 directories:
   output: release
 asar: true
